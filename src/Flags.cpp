@@ -15,6 +15,11 @@
 #endif
 
 LUAU_FASTFLAG(LuauSolverV2)
+LUAU_FASTFLAG(LuauIntegerType2)
+LUAU_FASTFLAG(LuauIntegerLibrary)
+LUAU_FASTFLAG(LuauIntegerFastcalls)
+LUAU_FASTFLAG(LuauIntegerBufferFastcalls)
+LUAU_FASTFLAG(DebugLuauAliasOrigins)
 LUAU_FASTINT(LuauTarjanChildLimit)
 LUAU_FASTINT(LuauTableTypeMaximumStringifierLength)
 
@@ -87,6 +92,16 @@ void registerFastFlagsCLI(std::unordered_map<std::string, std::string>& fastFlag
 
 void applyRequiredFlags()
 {
+    // Match Brickadia's LuauEnableLatestFeatures() + SolverMode::New flag set.
+    FFlag::LuauSolverV2.value = true;
+    FFlag::LuauIntegerType2.value = true;
+    FFlag::LuauIntegerLibrary.value = true;
+    FFlag::LuauIntegerFastcalls.value = true;
+    FFlag::LuauIntegerBufferFastcalls.value = true;
+
+    // Keeps the names of non-table aliases (AssetId<Thing>). Must be set before any definition file is checked.
+    FFlag::DebugLuauAliasOrigins.value = true;
+
     // Manually enforce a LuauTarjanChildLimit increase
     // TODO: re-evaluate the necessity of this change
     if (FInt::LuauTarjanChildLimit > 0 && FInt::LuauTarjanChildLimit < 15000)

@@ -788,7 +788,7 @@ TEST_CASE_FIXTURE(Fixture, "method_call_hover_uses_resolved_generic_instantiatio
 
     auto result = workspace.hover(params, nullptr);
     REQUIRE(result);
-    CHECK_EQ(result->contents.value, codeBlock("luau", "function ClassData:Get(self: ClassData<string>): string"));
+    CHECK_EQ(result->contents.value, codeBlock("luau", "function ClassData:Get(): string"));
 }
 
 TEST_CASE_FIXTURE(Fixture, "function_call_hover_uses_resolved_generic_instantiation")
