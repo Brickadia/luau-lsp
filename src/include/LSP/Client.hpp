@@ -25,6 +25,8 @@ struct Client
     lsp::ClientCapabilities capabilities;
     /// A registered definitions file passed by the client
     std::unordered_map<std::string, std::string> definitionsFiles{};
+    /// Definition files of the content define stage; non-empty switches on the Runtime and Content environments
+    std::unordered_map<std::string, std::string> contentDefinitionsFiles{};
     /// A registered documentation file passed by the client
     std::vector<std::string> documentationFiles{};
     /// Parsed documentation database

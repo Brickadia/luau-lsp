@@ -810,6 +810,11 @@ void LanguageServer::onInitialized([[maybe_unused]] const lsp::InitializedParams
         watchers.push_back(lsp::FileSystemWatcher{"**/.luaurc"});
         watchers.push_back(lsp::FileSystemWatcher{"**/.config.luau"});
         watchers.push_back(lsp::FileSystemWatcher{"**/*.{lua,luau}"});
+        watchers.push_back(lsp::FileSystemWatcher{"**/bundle.json"});
+        watchers.push_back(lsp::FileSystemWatcher{"**/Meta/Bundle.json"});
+        watchers.push_back(lsp::FileSystemWatcher{"**/*.brz"});
+        watchers.push_back(lsp::FileSystemWatcher{"**/BrickadiaContentIndex.json"});
+        watchers.push_back(lsp::FileSystemWatcher{"**/Config/DefaultAssetRedirects.ini"});
         client->registerCapability(
             "didChangedWatchedFilesCapability", "workspace/didChangeWatchedFiles", lsp::DidChangeWatchedFilesRegistrationOptions{watchers});
     }

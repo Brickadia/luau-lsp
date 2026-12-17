@@ -1015,8 +1015,14 @@ std::vector<lsp::CompletionItem> WorkspaceFolder::completion(const lsp::Completi
         items.emplace_back(item);
     }
 
-    if (auto module = frontend.getSourceModule(moduleName))
-        platform->handleCompletion(*textDocument, *module, position, items);
+    if (auto sourceModule = frontend.getSourceModule(moduleName))
+    {
+        const auto localModule = fragmentWasSuccessful ? fragmentStatusResult.result->incrementalModule : getModule(moduleName, forAutocomplete);
+        const auto fallbackModule = fragmentWasSuccessful ? getModule(moduleName, forAutocomplete) : getModule(moduleName, !forAutocomplete);
+        brickadiaContent.completeAssetIds(*this, *textDocument, *sourceModule, localModule, fallbackModule, position, params.textDocument.uri, items,
+            fragmentWasSuccessful ? &result.ancestry : nullptr);
+        platform->handleCompletion(*textDocument, *sourceModule, position, items);
+    }
 
     if (config.completion.suggestImports || config.completion.imports.enabled)
     {

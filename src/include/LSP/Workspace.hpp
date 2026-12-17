@@ -12,6 +12,7 @@
 #include "LSP/Client.hpp"
 #include "LSP/WorkspaceFileResolver.hpp"
 #include "Luau/Common.h"
+#include "LSP/BrickadiaContent.hpp"
 
 LUAU_FASTFLAG(LuauSolverV2)
 
@@ -36,9 +37,12 @@ public:
     std::string name;
     lsp::DocumentUri rootUri;
     WorkspaceFileResolver fileResolver;
+    // Outlives frontend so modules referencing runtime overlay types never dangle on teardown.
+    std::unique_ptr<Luau::TypeArena> runtimeOverlayTypes;
     Luau::Frontend frontend;
     Luau::TypeCheckLimits limits;
     std::optional<nlohmann::json> definitionsFileMetadata;
+    BrickadiaContentIndex brickadiaContent;
 
     /// Whether this workspace folder has received configuration data.
     /// We postpone all initial messages until configuration data is received from the client.
@@ -133,6 +137,15 @@ public:
 
 private:
     void registerTypes(const std::vector<std::string>& disabledGlobals);
+    /// Loads definition files into their own environment; hiddenGlobals are builtins the environment does not have.
+    void registerEnvironment(const char* name, const std::unordered_map<std::string, std::string>& files, const std::vector<std::string>& hiddenGlobals);
+    void refreshRuntimeContentOverlay();
+    void reportDefinitionsFile(const Uri& uri, const std::string& resolvedFilePath, const Luau::LoadDefinitionFileResult& result);
+
+    bool hasBrickadiaRuntimeDefs = false;
+    std::unordered_set<std::string> runtimeReservedTypeNames;
+    std::string lastRuntimeOverlaySource;
+    Luau::ScopePtr runtimeOverlayScope;
     void endAutocompletion(const lsp::CompletionParams& params);
     void suggestImports(const Luau::ModuleName& moduleName, const Luau::Position& position, const ClientConfiguration& config,
         const TextDocument& textDocument, std::vector<lsp::CompletionItem>& result, bool completingTypeReferencePrefix = true);

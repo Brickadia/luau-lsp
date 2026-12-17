@@ -9,8 +9,11 @@
 #include "Plugin/PluginDefinitions.hpp"
 #include "glob/match.h"
 #include "Luau/BuiltinDefinitions.h"
+#include "Luau/Clone.h"
 #include "Luau/NotNull.h"
+#include "Luau/Parser.h"
 #include "Luau/TimeTrace.h"
+#include "Luau/TypeInfer.h"
 #include "LuauFileUtils.hpp"
 
 LUAU_FASTFLAG(LuauSolverV2)
@@ -38,6 +41,8 @@ void WorkspaceFolder::openTextDocument(const lsp::DocumentUri& uri, const lsp::D
     // Mark the file as dirty as we don't know what changes were made to it
     auto moduleName = fileResolver.getModuleName(uri);
     frontend.markDirty(moduleName);
+    if (brickadiaContent.updateDocument(uri, params.textDocument.text))
+        refreshRuntimeContentOverlay();
 }
 
 static bool isWorkspaceDiagnosticsEnabled(const Client* client, const ClientConfiguration& config)
@@ -56,6 +61,8 @@ void WorkspaceFolder::updateTextDocument(const lsp::DocumentUri& uri, const lsp:
     }
     auto& textDocument = fileResolver.managedFiles.at(uri);
     textDocument.update(params.contentChanges, params.textDocument.version);
+    if (brickadiaContent.updateDocument(uri, textDocument.getText()))
+        refreshRuntimeContentOverlay();
 
     // Invalidate plugin cache for this document - forces re-transformation on next access
     fileResolver.invalidatePluginDocument(uri);
@@ -164,6 +171,8 @@ static void invalidateDependents(Luau::Frontend& frontend, const Luau::ModuleNam
 void WorkspaceFolder::closeTextDocument(const lsp::DocumentUri& uri)
 {
     fileResolver.managedFiles.erase(uri);
+    if (brickadiaContent.closeDocument(uri))
+        refreshRuntimeContentOverlay();
 
     // Mark the module as dirty as we no longer track its changes
     auto config = client->getConfiguration(rootUri);
@@ -224,10 +233,13 @@ void WorkspaceFolder::onDidChangeWatchedFiles(const std::vector<lsp::FileEvent>&
     std::vector<Luau::ModuleName> deletedModules;
     std::vector<Uri> deletedFiles;
     bool pluginFileChanged = false;
+    bool overlayDirty = false;
 
     for (const auto& change : changes)
     {
         platform->onDidChangeWatchedFiles(change);
+        if (brickadiaContent.onDidChangeWatchedFile(change))
+            overlayDirty = true;
 
         if (change.uri.filename() == ".luaurc" || change.uri.filename() == ".config.luau")
         {
@@ -268,6 +280,9 @@ void WorkspaceFolder::onDidChangeWatchedFiles(const std::vector<lsp::FileEvent>&
             }
         }
     }
+
+    if (overlayDirty)
+        refreshRuntimeContentOverlay();
 
     if (pluginFileChanged)
         reloadPlugins();
@@ -322,11 +337,14 @@ bool WorkspaceFolder::isDefinitionFile(const Uri& path, const std::optional<Clie
 {
     auto config = givenConfig ? *givenConfig : client->getConfiguration(rootUri);
 
-    for (auto& [_, file] : config.types.definitionFiles)
+    for (const auto* files : {&config.types.definitionFiles, &config.types.contentDefinitionFiles})
     {
-        if (rootUri.resolvePath(resolvePath(file)) == path)
+        for (auto& [_, file] : *files)
         {
-            return true;
+            if (rootUri.resolvePath(resolvePath(file)) == path)
+            {
+                return true;
+            }
         }
     }
 
@@ -550,7 +568,9 @@ Luau::LoadDefinitionFileResult WorkspaceFolder::loadDefinitionFile(
     if (result.success)
     {
         TextDocument textDocument(Uri(), "luau", 0, source);
-        definitionsFileState.emplace(packageName, DefinitionsFileState{std::move(textDocument), result.sourceModule, std::move(result.module)});
+        auto [it, _] = definitionsFileState.insert_or_assign(
+            packageName, DefinitionsFileState{std::move(textDocument), result.sourceModule, std::move(result.module)});
+        brickadiaContent.indexDefinitionsFile(packageName, it->second.sourceModule);
     }
 
     return result;
@@ -564,8 +584,9 @@ void WorkspaceFolder::registerTypes(const std::vector<std::string>& disabledGlob
     if (!FFlag::LuauSolverV2)
         Luau::registerBuiltinGlobals(frontend, frontend.globalsForAutocomplete);
 
-    auto& tagRegisterGlobals = FFlag::LuauSolverV2 ? frontend.globals : frontend.globalsForAutocomplete;
-    Luau::attachTag(Luau::getGlobalBinding(tagRegisterGlobals, "require"), "Require");
+    Luau::attachTag(Luau::getGlobalBinding(frontend.globals, "require"), "Require");
+    if (!FFlag::LuauSolverV2)
+        Luau::attachTag(Luau::getGlobalBinding(frontend.globalsForAutocomplete, "require"), "Require");
 
     // Register LSPPlugin environment for plugin type checking
     client->sendTrace("workspace initialization: registering LSPPlugin environment");
@@ -598,6 +619,15 @@ void WorkspaceFolder::registerTypes(const std::vector<std::string>& disabledGlob
         client->definitionsFiles.begin(), client->definitionsFiles.end()};
     std::sort(definitionsFilesToProcess.begin(), definitionsFilesToProcess.end());
 
+    // Split runtime and define-stage globals into separate environments.
+    if (!client->contentDefinitionsFiles.empty())
+    {
+        registerEnvironment(RuntimeEnvironment, client->definitionsFiles, {});
+        registerEnvironment(ContentEnvironment, client->contentDefinitionsFiles,
+            {"buffer", "collectgarbage", "coroutine", "debug", "gcinfo", "getfenv", "loadstring", "os", "setfenv", "vector"});
+        definitionsFilesToProcess.clear();
+    }
+
     for (const auto& [packageName, definitionsFile] : definitionsFilesToProcess)
     {
         auto resolvedFilePath = resolvePath(definitionsFile);
@@ -624,31 +654,11 @@ void WorkspaceFolder::registerTypes(const std::vector<std::string>& disabledGlob
 
         auto uri = Uri::file(resolvedFilePath);
 
-        if (result.success)
-        {
-            // Clear any set diagnostics
-            client->publishDiagnostics({uri, std::nullopt, {}});
+        // Update the text document URI to point to the actual file on disk
+        if (auto it = definitionsFileState.find(packageName); result.success && it != definitionsFileState.end())
+            it->second.textDocument = TextDocument(uri, "luau", 0, *definitionsContents);
 
-            // Update the text document URI to point to the actual file on disk
-            if (auto it = definitionsFileState.find(packageName); it != definitionsFileState.end())
-                it->second.textDocument = TextDocument(uri, "luau", 0, *definitionsContents);
-        }
-        else
-        {
-            client->sendWindowMessage(
-                lsp::MessageType::Error, "Failed to read definitions file " + resolvedFilePath + ". Extended types will not be provided");
-
-            // Display relevant diagnostics
-            std::vector<lsp::Diagnostic> diagnostics;
-            for (auto& error : result.parseResult.errors)
-                diagnostics.emplace_back(createParseErrorDiagnostic(error));
-
-            if (result.module)
-                for (auto& error : result.module->errors)
-                    diagnostics.emplace_back(createTypeErrorDiagnostic(error, &fileResolver));
-
-            client->publishDiagnostics({uri, std::nullopt, diagnostics});
-        }
+        reportDefinitionsFile(uri, resolvedFilePath, result);
     }
 
     if (!disabledGlobals.empty())
@@ -663,6 +673,262 @@ void WorkspaceFolder::registerTypes(const std::vector<std::string>& disabledGlob
     Luau::freeze(frontend.globals.globalTypes);
     if (!FFlag::LuauSolverV2)
         Luau::freeze(frontend.globalsForAutocomplete.globalTypes);
+
+    Luau::ScopePtr runtimeBaseScope =
+        !client->contentDefinitionsFiles.empty() ? frontend.getEnvironmentScope(RuntimeEnvironment) : frontend.globals.globalScope;
+    const auto contentName = frontend.globals.globalNames.names->get("Content");
+    hasBrickadiaRuntimeDefs =
+        runtimeBaseScope && runtimeBaseScope->lookupType("ScriptComponent").has_value() && contentName.value && runtimeBaseScope->lookup(contentName).has_value();
+
+    runtimeReservedTypeNames.clear();
+    if (hasBrickadiaRuntimeDefs)
+    {
+        for (Luau::ScopePtr scope = runtimeBaseScope; scope; scope = scope->parent)
+        {
+            for (const auto& [name, _] : scope->exportedTypeBindings)
+                runtimeReservedTypeNames.insert(name);
+            for (const auto& [name, _] : scope->privateTypeBindings)
+                runtimeReservedTypeNames.insert(name);
+        }
+    }
+}
+
+void WorkspaceFolder::reportDefinitionsFile(const Uri& uri, const std::string& resolvedFilePath, const Luau::LoadDefinitionFileResult& result)
+{
+    if (result.success)
+    {
+        // Clear any set diagnostics
+        client->publishDiagnostics({uri, std::nullopt, {}});
+        return;
+    }
+
+    client->sendWindowMessage(lsp::MessageType::Error, "Failed to read definitions file " + resolvedFilePath + ". Extended types will not be provided");
+
+    // Display relevant diagnostics
+    std::vector<lsp::Diagnostic> diagnostics;
+    for (auto& error : result.parseResult.errors)
+        diagnostics.emplace_back(createParseErrorDiagnostic(error));
+
+    if (result.module)
+        for (auto& error : result.module->errors)
+            diagnostics.emplace_back(createTypeErrorDiagnostic(error, &fileResolver));
+
+    client->publishDiagnostics({uri, std::nullopt, diagnostics});
+}
+
+void WorkspaceFolder::registerEnvironment(
+    const char* name, const std::unordered_map<std::string, std::string>& files, const std::vector<std::string>& hiddenGlobals)
+{
+    client->sendTrace(std::string("workspace initialization: registering ") + name + " environment");
+
+    std::vector<std::pair<std::string, std::string>> sortedFiles{files.begin(), files.end()};
+    std::sort(sortedFiles.begin(), sortedFiles.end());
+
+    frontend.registerBuiltinDefinition(name,
+        [this, sortedFiles, hiddenGlobals](Luau::Frontend& frontend, Luau::GlobalTypes& globals, Luau::ScopePtr scope)
+        {
+            for (const auto& [packageName, definitionsFile] : sortedFiles)
+            {
+                auto resolvedFilePath = resolvePath(definitionsFile);
+                brickadiaContent.addDefinitionsFilePath(resolvedFilePath);
+                client->sendLogMessage(lsp::MessageType::Info, "Loading definitions file: " + packageName + " - " + resolvedFilePath);
+
+                auto definitionsContents = Luau::FileUtils::readFile(resolvedFilePath);
+                if (!definitionsContents)
+                {
+                    client->sendWindowMessage(
+                        lsp::MessageType::Error, "Failed to read definitions file " + resolvedFilePath + ". Extended types will not be provided");
+                    continue;
+                }
+
+                auto uri = Uri::file(resolvedFilePath);
+                auto result = frontend.loadDefinitionFile(globals, scope, *definitionsContents, packageName, /* captureComments */ true);
+
+                if (result.success)
+                {
+                    auto [it, _] = definitionsFileState.insert_or_assign(packageName,
+                        DefinitionsFileState{TextDocument(uri, "luau", 0, *definitionsContents), std::move(result.sourceModule), std::move(result.module)});
+                    brickadiaContent.indexDefinitionsFile(packageName, it->second.sourceModule);
+                }
+
+                reportDefinitionsFile(uri, resolvedFilePath, result);
+            }
+
+            // Shadow the builtin with nil so this environment rejects it.
+            for (const auto& hidden : hiddenGlobals)
+                Luau::addGlobalBinding(globals, scope, hidden, Luau::Binding{frontend.builtinTypes->nilType});
+        });
+
+    frontend.addEnvironment(name);
+    frontend.applyBuiltinDefinitionToEnvironment(name, name);
+}
+
+static Luau::LoadDefinitionFileResult loadOverlayDefinitionFile(Luau::Frontend& frontend, const Luau::ScopePtr& baseScope,
+    const Luau::ScopePtr& targetScope, Luau::TypeArena& targetArena, std::string_view source, const std::string& packageName)
+{
+    Luau::SourceModule sourceModule;
+    sourceModule.name = packageName;
+    sourceModule.humanReadableName = packageName;
+
+    Luau::ParseOptions parseOpts;
+    parseOpts.allowDeclarationSyntax = true;
+    parseOpts.captureComments = true;
+    Luau::ParseResult parseResult =
+        Luau::Parser::parse(source.data(), source.size(), *sourceModule.names, *sourceModule.allocator, parseOpts);
+    sourceModule.root = parseResult.root;
+    sourceModule.mode = Luau::Mode::Definition;
+    sourceModule.hotcomments = std::move(parseResult.hotcomments);
+    sourceModule.commentLocations = std::move(parseResult.commentLocations);
+    if (!parseResult.errors.empty())
+        return Luau::LoadDefinitionFileResult{false, std::move(parseResult), std::move(sourceModule), nullptr};
+
+    Luau::InternalErrorReporter iceHandler{frontend.onInternalError, sourceModule.name};
+    Luau::ModulePtr checkedModule;
+    if (frontend.getLuauSolverMode() == Luau::SolverMode::New)
+    {
+        Luau::Frontend::Stats dummyStats;
+        checkedModule = Luau::check(
+            sourceModule,
+            Luau::Mode::Definition,
+            {},
+            frontend.builtinTypes,
+            Luau::NotNull{&iceHandler},
+            Luau::NotNull{&frontend.moduleResolver},
+            Luau::NotNull{frontend.fileResolver},
+            baseScope,
+            frontend.globals.globalTypeFunctionScope,
+            {},
+            frontend.options,
+            {},
+            /* recordJsonLog */ false,
+            dummyStats,
+            {});
+    }
+    else
+    {
+        Luau::TypeChecker typeChecker(
+            frontend.globals.globalScope, &frontend.moduleResolver, frontend.builtinTypes, &iceHandler);
+        checkedModule = typeChecker.check(sourceModule, Luau::Mode::Definition, baseScope);
+    }
+
+    if (!checkedModule || !checkedModule->errors.empty())
+        return Luau::LoadDefinitionFileResult{false, std::move(parseResult), std::move(sourceModule), std::move(checkedModule)};
+
+    targetScope->bindings.clear();
+    targetScope->exportedTypeBindings.clear();
+
+    Luau::CloneState cloneState{frontend.globals.builtinTypes};
+    std::vector<Luau::TypeId> typesToPersist;
+    typesToPersist.reserve(checkedModule->declaredGlobals.size() + checkedModule->exportedTypeBindings.size());
+
+    for (const auto& [name, ty] : checkedModule->declaredGlobals)
+    {
+        Luau::TypeId globalTy = Luau::clone(ty, targetArena, cloneState);
+        targetScope->bindings[frontend.globals.globalNames.names->getOrAdd(name.c_str())] = {globalTy, Luau::Location(), false, {}, {}};
+        typesToPersist.push_back(globalTy);
+    }
+
+    for (const auto& [name, ty] : checkedModule->exportedTypeBindings)
+    {
+        Luau::TypeFun globalTy = Luau::clone(ty, targetArena, cloneState);
+        targetScope->exportedTypeBindings[name] = globalTy;
+        typesToPersist.push_back(globalTy.type);
+    }
+
+    for (Luau::TypeId ty : typesToPersist)
+        Luau::persist(ty);
+    Luau::freeze(targetArena);
+
+    return Luau::LoadDefinitionFileResult{true, std::move(parseResult), std::move(sourceModule), std::move(checkedModule)};
+}
+
+void WorkspaceFolder::refreshRuntimeContentOverlay()
+{
+    if (!hasBrickadiaRuntimeDefs)
+        return;
+
+    Luau::ScopePtr baseScope =
+        !client->contentDefinitionsFiles.empty() ? frontend.getEnvironmentScope(RuntimeEnvironment) : frontend.globals.globalScope;
+
+    std::string overlay = brickadiaContent.buildRuntimeOverlayDefinitions(runtimeReservedTypeNames);
+    if (overlay == lastRuntimeOverlaySource)
+        return;
+
+    lastRuntimeOverlaySource = overlay;
+
+    auto invalidateRuntimeModules = [this]()
+    {
+        for (const auto& [modName, sourceNode] : frontend.sourceNodes)
+        {
+            const auto env = fileResolver.getEnvironmentForModule(modName);
+            if (env != ContentEnvironment && env != "LSPPlugin")
+            {
+                frontend.moduleResolver.eraseModule(modName);
+                frontend.moduleResolverForAutocomplete.eraseModule(modName);
+                sourceNode->setInvalidModuleDependency(true, false);
+                sourceNode->setInvalidModuleDependency(true, true);
+                frontend.markDirty(modName);
+            }
+        }
+    };
+
+    bool environmentChanged = false;
+
+    if (overlay.empty())
+    {
+        definitionsFileState.erase("@RuntimeContent");
+        if (!fileResolver.runtimeEnvironmentOverride.empty())
+        {
+            fileResolver.runtimeEnvironmentOverride.clear();
+            environmentChanged = true;
+        }
+        invalidateRuntimeModules();
+        if (runtimeOverlayScope)
+        {
+            runtimeOverlayScope->bindings.clear();
+            runtimeOverlayScope->exportedTypeBindings.clear();
+        }
+        runtimeOverlayTypes.reset();
+    }
+    else
+    {
+        static constexpr const char* kOverlayEnvName = "Runtime_overlay";
+
+        if (!runtimeOverlayScope)
+        {
+            runtimeOverlayScope = frontend.addEnvironment(kOverlayEnvName);
+            runtimeOverlayScope->parent = baseScope;
+        }
+
+        auto nextArena = std::make_unique<Luau::TypeArena>();
+        auto stagedScope = std::make_shared<Luau::Scope>(baseScope);
+        auto result = loadOverlayDefinitionFile(frontend, baseScope, stagedScope, *nextArena, overlay, "@RuntimeContent");
+        if (result.success)
+        {
+            // Drop cached runtime modules before replacing the previous overlay TypeArena.
+            invalidateRuntimeModules();
+            runtimeOverlayScope->bindings = std::move(stagedScope->bindings);
+            runtimeOverlayScope->exportedTypeBindings = std::move(stagedScope->exportedTypeBindings);
+            runtimeOverlayTypes = std::move(nextArena);
+
+            TextDocument textDocument(Uri::parse("internal://environments/RuntimeContent"), "luau", 0, overlay);
+            definitionsFileState.insert_or_assign("@RuntimeContent",
+                DefinitionsFileState{std::move(textDocument), std::move(result.sourceModule), std::move(result.module)});
+            fileResolver.runtimeEnvironmentOverride = kOverlayEnvName;
+            environmentChanged = true;
+        }
+        else
+        {
+            for (const auto& err : result.parseResult.errors)
+                client->sendLogMessage(lsp::MessageType::Warning, "Runtime overlay parse error: " + err.getMessage());
+            if (result.module)
+                for (const auto& err : result.module->errors)
+                    client->sendLogMessage(lsp::MessageType::Warning, "Runtime overlay type error: " + Luau::toString(err));
+        }
+    }
+
+    if (environmentChanged && isReady && client)
+        recomputeDiagnostics(client->getConfiguration(rootUri));
 }
 
 void WorkspaceFolder::lazyInitialize()
@@ -697,6 +963,12 @@ void WorkspaceFolder::setupWithConfiguration(const ClientConfiguration& configur
     {
         appliedFirstTimeConfiguration = true;
 
+        brickadiaContent.setWorkspaceRoot(rootUri);
+        for (const auto& [_, file] : client->contentDefinitionsFiles)
+            brickadiaContent.addDefinitionsFilePath(resolvePath(file));
+        for (const auto& [_, file] : client->definitionsFiles)
+            brickadiaContent.addDefinitionsFilePath(resolvePath(file));
+
         client->sendTrace("workspace: first time configuration, setting appropriate platform");
         platform = LSPPlatform::getPlatform(configuration, &fileResolver, this);
         fileResolver.platform = platform.get();
@@ -704,6 +976,11 @@ void WorkspaceFolder::setupWithConfiguration(const ClientConfiguration& configur
 
         registerTypes(configuration.types.disabledGlobals);
     }
+
+    for (const auto& [_, file] : configuration.types.contentDefinitionFiles)
+        brickadiaContent.addDefinitionsFilePath(resolvePath(file));
+    for (const auto& [_, file] : configuration.types.definitionFiles)
+        brickadiaContent.addDefinitionsFilePath(resolvePath(file));
 
     client->sendTrace("workspace: apply platform-specific configuration");
 
@@ -730,6 +1007,8 @@ void WorkspaceFolder::setupWithConfiguration(const ClientConfiguration& configur
         fileResolver.pluginManager.reset();
         fileResolver.clearPluginDocuments();
     }
+
+    refreshRuntimeContentOverlay();
 
     if (configuration.index.enabled)
         indexFiles(configuration);

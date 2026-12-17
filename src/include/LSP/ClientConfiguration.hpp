@@ -15,10 +15,13 @@ struct ClientTypesConfiguration
 {
     /// Any definition files to load globally
     std::unordered_map<std::string, std::string> definitionFiles{};
+    /// Definition files of Brickadia's content define stage. When set, scripts in a `define` folder check against these and every other
+    /// script against definitionFiles, each in its own environment.
+    std::unordered_map<std::string, std::string> contentDefinitionFiles{};
     /// A list of globals to remove from the global scope. Accepts full libraries or particular functions (e.g., `table` or `table.clone`)
     std::vector<std::string> disabledGlobals{};
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ClientTypesConfiguration, definitionFiles, disabledGlobals)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ClientTypesConfiguration, definitionFiles, contentDefinitionFiles, disabledGlobals)
 
 enum struct InlayHintsParameterNamesConfig
 {
@@ -171,7 +174,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ClientIndexConfiguration, enable
 
 struct ClientFFlagsConfiguration
 {
-    /// Enable all (boolean) Luau FFlags by default. These flags can later be overriden by `#luau-lsp.fflags.override#`
+    /// Enable all (boolean) Luau FFlags by default. Override with `#brickadia-luau.fflags.override#`
     bool enableByDefault = true;
     // Override FFlags passed to Luau
     std::unordered_map<std::string, std::string> override;
@@ -231,7 +234,7 @@ struct ClientPlatformConfiguration
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ClientPlatformConfiguration, type);
 
-// These are the passed configuration options by the client, prefixed with `luau-lsp.`
+// Client configuration options prefixed with `brickadia-luau.`
 // Here we also define the default settings
 struct ClientConfiguration
 {

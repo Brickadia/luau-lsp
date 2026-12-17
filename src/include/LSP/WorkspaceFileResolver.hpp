@@ -76,6 +76,11 @@ public:
     }
 };
 
+/// Brickadia's script environments, used once the client provides content definitions: modules in a `define` folder
+/// are content definition scripts, every other module is a runtime script.
+inline constexpr const char* RuntimeEnvironment = "Runtime";
+inline constexpr const char* ContentEnvironment = "Content";
+
 struct WorkspaceFileResolver
     : Luau::FileResolver
     , Luau::ConfigResolver
@@ -98,6 +103,9 @@ public:
 
     // Currently opened files where content is managed by client
     mutable std::unordered_map<Uri, TextDocument, UriHash> managedFiles{};
+
+    // Active runtime overlay environment name (when generated Brickadia runtime content types are loaded).
+    std::string runtimeEnvironmentOverride;
 
     WorkspaceFileResolver()
     {

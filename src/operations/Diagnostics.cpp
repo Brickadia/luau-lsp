@@ -56,7 +56,8 @@ lsp::DocumentDiagnosticReport WorkspaceFolder::documentDiagnostics(
 
     // If there was an error retrieving the source module
     // Bail early with an empty report - it is likely that the file was closed
-    if (!frontend.getSourceModule(moduleName))
+    auto sourceModule = frontend.getSourceModule(moduleName);
+    if (!sourceModule)
         return report;
 
     auto config = client->getConfiguration(rootUri);
@@ -109,6 +110,12 @@ lsp::DocumentDiagnosticReport WorkspaceFolder::documentDiagnostics(
     }
     for (auto& error : cr.lintResult.warnings)
         report.items.emplace_back(createLintDiagnostic(error, *textDocument));
+
+    if (brickadiaContent.hasDefinitions())
+    {
+        auto checkedModule = getModule(moduleName, /* forAutocomplete= */ false);
+        brickadiaContent.collectDiagnostics(*this, **textDocument, *sourceModule, checkedModule, params.textDocument.uri, report.items);
+    }
 
     return report;
 }
@@ -173,11 +180,14 @@ lsp::WorkspaceDiagnosticReport WorkspaceFolder::workspaceDiagnostics(const lsp::
             documentReport.version = document->version();
 
         // Compute new check result
-        Luau::CheckResult cr = checkSimple(moduleName, /* cancellationToken= */ nullptr);
+        const bool checkContentAssetIds = brickadiaContent.hasDefinitions() && fileResolver.getEnvironmentForModule(moduleName) == ContentEnvironment;
+        Luau::CheckResult cr = checkContentAssetIds ? checkStrict(moduleName, /* cancellationToken= */ nullptr, /* forAutocomplete= */ false)
+                                                    : checkSimple(moduleName, /* cancellationToken= */ nullptr);
 
         // If there was an error retrieving the source module, disregard this file
         // TODO: should we file a diagnostic?
-        if (!frontend.getSourceModule(moduleName))
+        auto sourceModule = frontend.getSourceModule(moduleName);
+        if (!sourceModule)
             continue;
 
         documentReport.items.reserve(cr.errors.size() + cr.lintResult.errors.size() + cr.lintResult.warnings.size());
@@ -202,6 +212,13 @@ lsp::WorkspaceDiagnosticReport WorkspaceFolder::workspaceDiagnostics(const lsp::
         }
         for (auto& error : cr.lintResult.warnings)
             documentReport.items.emplace_back(createLintDiagnostic(error, document));
+
+        if (checkContentAssetIds)
+        {
+            TextDocumentPtr docPtr = fileResolver.getOrCreateTextDocumentFromModuleName(moduleName);
+            if (docPtr)
+                brickadiaContent.collectDiagnostics(*this, **docPtr, *sourceModule, getModule(moduleName, false), uri, documentReport.items);
+        }
 
         workspaceReport.items.emplace_back(documentReport);
     }

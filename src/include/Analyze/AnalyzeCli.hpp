@@ -11,7 +11,7 @@
 struct WorkspaceFileResolver;
 class WorkspaceFolder;
 
-std::unordered_map<std::string, std::string> processDefinitionsFilePaths(const argparse::ArgumentParser& program);
+std::unordered_map<std::string, std::string> processDefinitionsFilePaths(const argparse::ArgumentParser& program, const std::string& argument = "--definitions");
 
 enum class ReportFormat
 {

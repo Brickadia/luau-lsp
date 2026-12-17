@@ -661,6 +661,9 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
     }
     else if (auto string = node->as<Luau::AstExprConstantString>())
     {
+        if (auto assetHover = brickadiaContent.hoverAssetId(*this, *sourceModule, module, string, params.textDocument.uri))
+            return assetHover;
+
         if (config.hover.includeStringLength)
         {
             auto byteLen = string->value.size;
