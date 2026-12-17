@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { execFile } from "child_process";
 import * as os from "os";
 import {
   CloseAction,
@@ -28,13 +29,19 @@ import * as utils from "./utils";
 
 let client: LanguageClient | undefined = undefined;
 const clientDisposables: vscode.Disposable[] = [];
+let startInFlight: Promise<void> | undefined = undefined;
+let restartQueued = false;
+let warnedUpstreamConflict = false;
 
 const FFLAG_KINDS = ["FFlag", "FInt", "DFFlag", "DFInt"];
+const UPSTREAM_EXTENSION_ID = "JohnnyMorganz.luau-lsp";
+const SUPPRESS_CONFLICT_KEY = "brickadia-luau.suppressUpstreamConflictWarning";
 
 // Commands the server may ask the client to run through `$/command`.
 const SERVER_COMMANDS = new Set(["cursorMove"]);
 
 type FFlags = Record<string, string>;
+type ActivationMode = "auto" | "always" | "off";
 
 const isAlphanumericUnderscore = (str: string) => {
   return /^[a-zA-Z0-9_]+$/.test(str);
@@ -67,7 +74,7 @@ class ClientErrorHandler implements ErrorHandler {
       if (diff <= 3 * 60 * 1000) {
         return {
           action: CloseAction.DoNotRestart,
-          message: `The Luau Language server crashed ${this.maxRestartCount + 1} times in the last 3 minutes. The server will not be restarted. See the output for more information.`,
+          message: `The Brickadia Luau language server crashed ${this.maxRestartCount + 1} times in the last 3 minutes. The server will not be restarted. See the output for more information.`,
         };
       } else {
         this.restarts.shift();
@@ -85,16 +92,186 @@ const resolveWorkspacePath = (configuredPath: string) => {
   return vscode.Uri.file(resolved);
 };
 
-const startLanguageServer = async (context: vscode.ExtensionContext) => {
+const resolveServerBinaryPath = async (
+  context: vscode.ExtensionContext,
+): Promise<string> => {
+  const serverConfiguration = vscode.workspace.getConfiguration(
+    "brickadia-luau.server",
+  );
+  const serverBinConfig = utils.resolvePath(
+    serverConfiguration.get("path", "").trim(),
+  );
+  const serverBinUri =
+    vscode.workspace.workspaceFolders &&
+    vscode.workspace.workspaceFolders.length > 0
+      ? utils.resolveUri(
+          vscode.workspace.workspaceFolders[0].uri,
+          serverBinConfig,
+        )
+      : vscode.Uri.file(serverBinConfig);
+
+  if (serverBinConfig !== "" && (await utils.exists(serverBinUri))) {
+    return serverBinUri.fsPath;
+  }
+
+  if (serverBinConfig !== "") {
+    vscode.window.showWarningMessage(
+      `Server binary at path \`${serverBinUri.fsPath}\` does not exist, falling back to bundled binary`,
+    );
+  }
+
+  return vscode.Uri.joinPath(
+    context.extensionUri,
+    "bin",
+    os.platform() === "win32" ? "server.exe" : "server",
+  ).fsPath;
+};
+
+const detectBrickadiaWorkspace = (
+  serverBinPath: string,
+  folderPaths: string[],
+): Promise<boolean> => {
+  return new Promise((resolve) => {
+    execFile(serverBinPath, ["detect", ...folderPaths], { timeout: 5000 }, (err) => {
+      resolve(err === null);
+    });
+  });
+};
+
+const shouldActivateForWorkspace = async (
+  serverBinPath: string,
+): Promise<boolean> => {
+  const mode = vscode.workspace
+    .getConfiguration("brickadia-luau")
+    .get<ActivationMode>("activation", "auto");
+
+  if (mode === "off") {
+    return false;
+  }
+  if (mode === "always") {
+    return true;
+  }
+
+  const hasExplicitTypesFor = (scope?: vscode.ConfigurationScope) => {
+    const typesConfig = vscode.workspace.getConfiguration(
+      "brickadia-luau.types",
+      scope,
+    );
+    return (
+      Object.keys(
+        typesConfig.get<Record<string, string>>("definitionFiles") ?? {},
+      ).length > 0 ||
+      Object.keys(
+        typesConfig.get<Record<string, string>>("contentDefinitionFiles") ?? {},
+      ).length > 0 ||
+      (typesConfig.get<string[]>("documentationFiles") ?? []).length > 0
+    );
+  };
+
+  const folders = vscode.workspace.workspaceFolders;
+  if (
+    hasExplicitTypesFor() ||
+    (folders && folders.some((folder) => hasExplicitTypesFor(folder.uri)))
+  ) {
+    return true;
+  }
+
+  if (!folders || folders.length === 0) {
+    return false;
+  }
+
+  return detectBrickadiaWorkspace(
+    serverBinPath,
+    folders.map((folder) => folder.uri.fsPath),
+  );
+};
+
+const warnIfUpstreamExtensionEnabled = (context: vscode.ExtensionContext) => {
+  if (warnedUpstreamConflict) {
+    return;
+  }
+  if (context.globalState.get<boolean>(SUPPRESS_CONFLICT_KEY, false)) {
+    return;
+  }
+  if (!vscode.extensions.getExtension(UPSTREAM_EXTENSION_ID)) {
+    return;
+  }
+
+  warnedUpstreamConflict = true;
+  void vscode.window
+    .showWarningMessage(
+      "JohnnyMorganz.luau-lsp is also enabled in this workspace. Disable it for this workspace to avoid duplicate diagnostics.",
+      "Open Extensions",
+      "Don't Show Again",
+    )
+    .then((choice) => {
+      if (choice === "Open Extensions") {
+        void vscode.commands.executeCommand(
+          "workbench.extensions.search",
+          `@id:${UPSTREAM_EXTENSION_ID}`,
+        );
+      } else if (choice === "Don't Show Again") {
+        void context.globalState.update(SUPPRESS_CONFLICT_KEY, true);
+      }
+    });
+};
+
+const stopLanguageServer = async () => {
   for (const disposable of clientDisposables) {
     disposable.dispose();
   }
-  clientDisposables.splice(0, clientDisposables.length); // empty the list
+  clientDisposables.splice(0, clientDisposables.length);
   if (client) {
-    await client.stop();
+    const runningClient = client;
+    client = undefined;
+    await runningClient.stop();
+  }
+  await vscode.commands.executeCommand(
+    "setContext",
+    "brickadia-luau.active",
+    false,
+  );
+};
+
+const requestRestartLanguageServer = async (
+  context: vscode.ExtensionContext,
+) => {
+  if (startInFlight) {
+    restartQueued = true;
+    return;
   }
 
-  console.log("Starting Luau Language Server");
+  do {
+    restartQueued = false;
+    startInFlight = startLanguageServer(context);
+    try {
+      await startInFlight;
+    } finally {
+      startInFlight = undefined;
+    }
+  } while (restartQueued);
+};
+
+const startLanguageServer = async (context: vscode.ExtensionContext) => {
+  await stopLanguageServer();
+
+  const serverBinPath = await resolveServerBinaryPath(context);
+  const debugBinPath = process.env["LUAU_LSP_SERVER_PATH"]
+    ? vscode.Uri.file(process.env["LUAU_LSP_SERVER_PATH"]).fsPath
+    : serverBinPath;
+  const detectBinPath =
+    context.extensionMode === vscode.ExtensionMode.Development
+      ? debugBinPath
+      : serverBinPath;
+
+  if (!(await shouldActivateForWorkspace(detectBinPath))) {
+    console.log("Brickadia Luau dormant (not a Brickadia workspace)");
+    return;
+  }
+
+  warnIfUpstreamExtensionEnabled(context);
+
+  console.log("Starting Brickadia Luau Language Server");
 
   const args = ["lsp"];
   const debugArgs = ["lsp"];
@@ -108,43 +285,11 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
     }
   };
 
-  const typesConfig = vscode.workspace.getConfiguration("luau-lsp.types");
-
-  // Load extra type definitions
-  const definitionFilesConfig =
-    typesConfig.get<{ [packageName: string]: string }>("definitionFiles") ??
-    {};
-
-  for (const [packageName, definitionPath] of Object.entries(
-    definitionFilesConfig,
-  )) {
-    const uri = resolveWorkspacePath(definitionPath);
-    if (await utils.exists(uri)) {
-      addArg(`--definitions:${packageName}=${uri.fsPath}`);
-    } else {
-      vscode.window.showWarningMessage(
-        `Definitions file '${packageName}' at ${definitionPath} does not exist, types will not be provided from this file`,
-      );
-    }
-  }
-
-  // Load extra documentation files
-  for (const documentationPath of typesConfig.get<string[]>(
-    "documentationFiles",
-  ) ?? []) {
-    const uri = resolveWorkspacePath(documentationPath);
-    if (await utils.exists(uri)) {
-      addArg(`--docs=${uri.fsPath}`);
-    } else {
-      vscode.window.showWarningMessage(
-        `Documentations file at ${documentationPath} does not exist`,
-      );
-    }
-  }
-
   // Handle FFlags
   const fflags: FFlags = {};
-  const fflagsConfig = vscode.workspace.getConfiguration("luau-lsp.fflags");
+  const fflagsConfig = vscode.workspace.getConfiguration(
+    "brickadia-luau.fflags",
+  );
 
   if (!fflagsConfig.get<boolean>("enableByDefault")) {
     addArg("--no-flags-enabled");
@@ -177,36 +322,9 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
     }
   }
 
-  const serverConfiguration =
-    vscode.workspace.getConfiguration("luau-lsp.server");
-
-  const serverBinConfig = utils.resolvePath(
-    serverConfiguration.get("path", "").trim(),
+  const serverConfiguration = vscode.workspace.getConfiguration(
+    "brickadia-luau.server",
   );
-  const serverBinUri =
-    vscode.workspace.workspaceFolders &&
-    vscode.workspace.workspaceFolders.length > 0
-      ? utils.resolveUri(
-          vscode.workspace.workspaceFolders[0].uri,
-          serverBinConfig,
-        )
-      : vscode.Uri.file(serverBinConfig);
-  let serverBinPath;
-
-  if (serverBinConfig !== "" && (await utils.exists(serverBinUri))) {
-    serverBinPath = serverBinUri.fsPath;
-  } else {
-    if (serverBinConfig !== "") {
-      vscode.window.showWarningMessage(
-        `Server binary at path \`${serverBinUri.fsPath}\` does not exist, falling back to bundled binary`,
-      );
-    }
-    serverBinPath = vscode.Uri.joinPath(
-      context.extensionUri,
-      "bin",
-      os.platform() === "win32" ? "server.exe" : "server",
-    ).fsPath;
-  }
 
   const transport =
     serverConfiguration.get<"stdio" | "pipe">(
@@ -237,7 +355,7 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
           if (action === "Configure Settings") {
             vscode.commands.executeCommand(
               "workbench.action.openSettings",
-              "luau-lsp.server.baseLuaurc",
+              "brickadia-luau.server.baseLuaurc",
             );
           }
         });
@@ -250,11 +368,8 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
     transport,
   };
 
-  // If debugging, run the locally build extension, with local type definitions file
   const debug: Executable = {
-    command: process.env["LUAU_LSP_SERVER_PATH"]
-      ? vscode.Uri.file(process.env["LUAU_LSP_SERVER_PATH"]).fsPath
-      : serverBinPath,
+    command: debugBinPath,
     args: debugArgs,
     transport,
   };
@@ -263,8 +378,8 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
 
   const clientOptions: LanguageClientOptions = {
     documentSelector: vscode.workspace
-      .getConfiguration("luau-lsp")
-      .get<boolean>("analyzeLuaFiles", true)
+      .getConfiguration("brickadia-luau")
+      .get<boolean>("analyzeLuaFiles", false)
       ? [
           { language: "luau", scheme: "file" },
           { language: "luau", scheme: "untitled" },
@@ -277,10 +392,10 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
         ],
     diagnosticPullOptions: {
       onChange: vscode.workspace
-        .getConfiguration("luau-lsp.diagnostics")
+        .getConfiguration("brickadia-luau.diagnostics")
         .get("pullOnChange", true),
       onSave: vscode.workspace
-        .getConfiguration("luau-lsp.diagnostics")
+        .getConfiguration("brickadia-luau.diagnostics")
         .get("pullOnSave", true),
     },
     initializationOptions: {
@@ -296,8 +411,8 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
   };
 
   client = new LanguageClient(
-    "luau",
-    "Luau Language Server",
+    "brickadia-luau",
+    "Brickadia Luau Language Server",
     serverOptions,
     clientOptions,
   );
@@ -311,7 +426,7 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
 
   clientDisposables.push(
     vscode.commands.registerCommand(
-      "luau-lsp.rename",
+      "brickadia-luau.rename",
       async (
         uriString: string,
         position: { line: number; character: number },
@@ -334,75 +449,84 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
 
   console.log("LSP Setup");
   await client.start();
+  await vscode.commands.executeCommand(
+    "setContext",
+    "brickadia-luau.active",
+    true,
+  );
 };
 
 export async function activate(context: vscode.ExtensionContext) {
-  console.log("Luau LSP activated");
+  console.log("Brickadia Luau activated");
 
   context.subscriptions.push(
-    vscode.commands.registerCommand("luau-lsp.reloadServer", async () => {
-      vscode.window.showInformationMessage("Reloading Language Server");
-      await startLanguageServer(context);
+    vscode.commands.registerCommand("brickadia-luau.reloadServer", async () => {
+      vscode.window.showInformationMessage(
+        "Reloading Brickadia Luau Language Server",
+      );
+      await requestRestartLanguageServer(context);
     }),
-    vscode.commands.registerCommand("luau-lsp.flushTimeTrace", async () => {
+    vscode.commands.registerCommand("brickadia-luau.flushTimeTrace", async () => {
       if (client) {
         client.sendNotification("$/flushTimeTrace");
       }
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      void requestRestartLanguageServer(context);
     }),
   );
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration("luau-lsp.server")) {
+      if (e.affectsConfiguration("brickadia-luau.activation")) {
+        void requestRestartLanguageServer(context);
+      } else if (!client && e.affectsConfiguration("brickadia-luau.types")) {
+        void requestRestartLanguageServer(context);
+      } else if (e.affectsConfiguration("brickadia-luau.server")) {
         vscode.window
           .showInformationMessage(
-            "Luau LSP server configuration has changed, reload server for this to take effect.",
+            "Brickadia Luau server configuration has changed, reload server for this to take effect.",
             "Reload Language Server",
           )
           .then((command) => {
             if (command === "Reload Language Server") {
-              vscode.commands.executeCommand("luau-lsp.reloadServer");
+              vscode.commands.executeCommand("brickadia-luau.reloadServer");
             }
           });
       } else if (
-        e.affectsConfiguration("luau-lsp.fflags") ||
-        e.affectsConfiguration("luau-lsp.completion.enableFragmentAutocomplete")
+        e.affectsConfiguration("brickadia-luau.fflags") ||
+        e.affectsConfiguration(
+          "brickadia-luau.completion.enableFragmentAutocomplete",
+        )
       ) {
         vscode.window
           .showInformationMessage(
-            "Luau FFlags have been changed, reload server for this to take effect.",
+            "Brickadia Luau FFlags have been changed, reload server for this to take effect.",
             "Reload Language Server",
           )
           .then((command) => {
             if (command === "Reload Language Server") {
-              vscode.commands.executeCommand("luau-lsp.reloadServer");
+              vscode.commands.executeCommand("brickadia-luau.reloadServer");
             }
           });
-      } else if (
-        e.affectsConfiguration("luau-lsp.types") ||
-        e.affectsConfiguration("luau-lsp.platform.type") ||
-        e.affectsConfiguration("luau-lsp.analyzeLuaFiles")
-      ) {
+      } else if (e.affectsConfiguration("brickadia-luau.analyzeLuaFiles")) {
         vscode.window
           .showInformationMessage(
-            "Luau type definitions have been changed, reload server for this to take effect.",
+            "Brickadia Luau file selection has changed, reload server for this to take effect.",
             "Reload Language Server",
           )
           .then((command) => {
             if (command === "Reload Language Server") {
-              vscode.commands.executeCommand("luau-lsp.reloadServer");
+              vscode.commands.executeCommand("brickadia-luau.reloadServer");
             }
           });
       }
     }),
   );
 
-  await startLanguageServer(context);
+  await requestRestartLanguageServer(context);
 }
 
 export async function deactivate() {
-  return Promise.allSettled([
-    client?.stop(),
-    clientDisposables.map((disposable) => disposable.dispose()),
-  ]);
+  await stopLanguageServer();
 }

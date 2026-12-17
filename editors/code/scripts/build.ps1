@@ -1,11 +1,12 @@
 # Bundles the extension with a pinned esbuild binary, copies in the server, and optionally packs a .vsix, without npm.
 #
-# Usage: pwsh scripts/build.ps1 -Server <path to built luau-lsp executable> [-Package] [-Development]
+# Usage: pwsh scripts/build.ps1 -Server <path to built luau-lsp executable> [-Package] [-TargetPlatform <vsce platform>] [-Development]
 # Install the result with `code --install-extension <vsix>`.
 
 param(
 	[Parameter(Mandatory)][string]$Server,
 	[switch]$Package,
+	[string]$TargetPlatform,
 	[switch]$Development
 )
 
@@ -26,14 +27,15 @@ $esbuildIntegrity = @{
 
 $os = if ($IsWindows) { 'win32' } elseif ($IsMacOS) { 'darwin' } else { 'linux' }
 $arch = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'x64' }
-$platform = "$os-$arch"
-if (-not $esbuildIntegrity.ContainsKey($platform)) { throw "No pinned esbuild for $platform" }
+$hostPlatform = "$os-$arch"
+$platform = if ($TargetPlatform) { $TargetPlatform } else { $hostPlatform }
+if (-not $esbuildIntegrity.ContainsKey($hostPlatform)) { throw "No pinned esbuild for $hostPlatform" }
 
-$esbuildDir = Join-Path $root ".cache/esbuild-$esbuildVersion-$platform"
+$esbuildDir = Join-Path $root ".cache/esbuild-$esbuildVersion-$hostPlatform"
 $esbuild = if ($IsWindows) { Join-Path $esbuildDir 'esbuild.exe' } else { Join-Path $esbuildDir 'bin/esbuild' }
 if (-not (Test-Path $esbuild))
 {
-	Expand-NpmPackage "@esbuild/$platform" $esbuildVersion $esbuildIntegrity[$platform] $esbuildDir
+	Expand-NpmPackage "@esbuild/$hostPlatform" $esbuildVersion $esbuildIntegrity[$hostPlatform] $esbuildDir
 }
 
 if (-not (Test-Path $Server)) { throw "Server binary not found: $Server" }
@@ -53,8 +55,10 @@ finally { Remove-Item Env:NODE_PATH }
 if ($LASTEXITCODE -ne 0) { throw 'esbuild failed' }
 
 $bin = Join-Path $root 'bin'
+if (Test-Path $bin) { Remove-Item -Recurse -Force $bin }
 New-Item -ItemType Directory -Force $bin | Out-Null
-Copy-Item $Server (Join-Path $bin $(if ($IsWindows) { 'server.exe' } else { 'server' })) -Force
+$isTargetWindows = $platform.StartsWith('win32-')
+Copy-Item $Server (Join-Path $bin $(if ($isTargetWindows) { 'server.exe' } else { 'server' })) -Force
 
 if (-not $Package) { return }
 
@@ -67,6 +71,7 @@ foreach ($item in 'package.json', 'language-configuration.json', 'dist', 'bin', 
 {
 	Copy-Item (Join-Path $root $item) $extension -Recurse
 }
+Copy-Item (Join-Path $root '../../README.md') (Join-Path $extension 'README.md')
 Copy-Item (Join-Path $root '../../LICENSE.md') (Join-Path $extension 'LICENSE.md')
 Copy-Item (Join-Path $root 'vendor/NOTICES.md') (Join-Path $extension 'NOTICES.md')
 
@@ -75,7 +80,7 @@ $escape = { param($text) [Security.SecurityElement]::Escape($text) }
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Language="en-US" Id="$($manifest.name)" Version="$($manifest.version)" Publisher="$($manifest.publisher)" />
+    <Identity Language="en-US" Id="$($manifest.name)" Version="$($manifest.version)" Publisher="$($manifest.publisher)" TargetPlatform="$platform" />
     <DisplayName>$(& $escape $manifest.displayName)</DisplayName>
     <Description xml:space="preserve">$(& $escape $manifest.description)</Description>
     <Tags>$(& $escape ($manifest.keywords -join ','))</Tags>
@@ -86,6 +91,9 @@ $escape = { param($text) [Security.SecurityElement]::Escape($text) }
       <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value="" />
       <Property Id="Microsoft.VisualStudio.Code.ExtensionPack" Value="" />
       <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="workspace" />
+      <Property Id="Microsoft.VisualStudio.Services.Links.Source" Value="$(& $escape $manifest.repository.url)" />
+      <Property Id="Microsoft.VisualStudio.Services.Links.Getstarted" Value="$(& $escape $manifest.homepage)" />
+      <Property Id="Microsoft.VisualStudio.Services.Links.Support" Value="$(& $escape $manifest.bugs.url)" />
     </Properties>
     <License>extension/LICENSE.md</License>
     <Icon>extension/$($manifest.icon)</Icon>
@@ -96,6 +104,7 @@ $escape = { param($text) [Security.SecurityElement]::Escape($text) }
   <Dependencies />
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />
     <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE.md" Addressable="true" />
     <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/$($manifest.icon)" Addressable="true" />
   </Assets>

@@ -175,9 +175,9 @@ void LSPClient::requestConfiguration(const std::vector<lsp::DocumentUri>& uris)
     for (auto& uri : uris)
     {
         if (uri == Uri()) // Handle null workspace (global config)
-            items.emplace_back(lsp::ConfigurationItem{std::nullopt, "luau-lsp"});
+            items.emplace_back(lsp::ConfigurationItem{std::nullopt, "brickadia-luau"});
         else
-            items.emplace_back(lsp::ConfigurationItem{uri, "luau-lsp"});
+            items.emplace_back(lsp::ConfigurationItem{uri, "brickadia-luau"});
     }
 
 
