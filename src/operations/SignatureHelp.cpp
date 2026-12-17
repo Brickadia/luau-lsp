@@ -139,11 +139,13 @@ std::optional<lsp::SignatureHelp> WorkspaceFolder::signatureHelp(
         }
 
         if (std::optional<std::string> docs;
-            baseDocumentationSymbol && (docs = printDocumentation(client->documentation, *baseDocumentationSymbol)) && docs)
+            baseDocumentationSymbol && (docs = printDocumentation(client->documentation, *baseDocumentationSymbol, /* includeParamsAndReturns= */ false)) && docs)
             documentation.value = *docs;
         else if (ftv->definition && ftv->definition->definitionModuleName)
             documentation.value =
                 printMoonwaveDocumentation(getComments(ftv->definition->definitionModuleName.value(), ftv->definition->definitionLocation));
+
+        const bool hasSelfArgName = !ftv->argNames.empty() && ftv->argNames[0] && ftv->argNames[0]->name == "self";
 
         // Create each parameter label
         std::vector<lsp::ParameterInformation> parameters{};
@@ -158,6 +160,7 @@ std::optional<lsp::SignatureHelp> WorkspaceFolder::signatureHelp(
         typeStringOpts.functionTypeArguments = true;
         typeStringOpts.hideNamedFunctionTypeParameters = false;
         typeStringOpts.hideTableKind = opts.hideTableKind;
+        typeStringOpts.maxTypeLength = 0;
         typeStringOpts.scope = scope;
 
         for (; it != Luau::end(ftv->argTypes); it++, idx++)
@@ -170,7 +173,7 @@ std::optional<lsp::SignatureHelp> WorkspaceFolder::signatureHelp(
             // TODO: parse moonwave docs for param documentation?
             lsp::MarkupContent parameterDocumentation{lsp::MarkupKind::Markdown, ""};
             if (baseDocumentationSymbol)
-                if (auto docs = printDocumentation(client->documentation, *baseDocumentationSymbol + "/param/" + std::to_string(idx)))
+                if (auto docs = printParameterDocumentation(client->documentation, *baseDocumentationSymbol, idx, hasSelfArgName))
                     parameterDocumentation.value = *docs;
 
             // Compute the label
@@ -204,7 +207,7 @@ std::optional<lsp::SignatureHelp> WorkspaceFolder::signatureHelp(
                 // TODO: parse moonwave docs for param documentation?
                 lsp::MarkupContent parameterDocumentation{lsp::MarkupKind::Markdown, ""};
                 if (baseDocumentationSymbol)
-                    if (auto docs = printDocumentation(client->documentation, *baseDocumentationSymbol + "/param/" + std::to_string(idx)))
+                    if (auto docs = printParameterDocumentation(client->documentation, *baseDocumentationSymbol, idx, hasSelfArgName))
                         parameterDocumentation.value = *docs;
 
                 // Compute the label
@@ -243,12 +246,17 @@ std::optional<lsp::SignatureHelp> WorkspaceFolder::signatureHelp(
     // Handle single function
     if (auto ftv = Luau::get<Luau::FunctionType>(followedId))
         addSignature(followedId, ftv);
-
-    // Handle overloaded function
-    if (auto intersect = Luau::get<Luau::IntersectionType>(followedId))
+    else if (auto selected = selectStringDispatchOverload(followedId, candidate))
+    {
+        if (auto ftv = Luau::get<Luau::FunctionType>(*selected))
+            addSignature(*selected, ftv);
+    }
+    else if (auto intersect = Luau::get<Luau::IntersectionType>(followedId))
+    {
         for (Luau::TypeId part : intersect->parts)
             if (auto candidateFunctionType = Luau::get<Luau::FunctionType>(part))
                 addSignature(part, candidateFunctionType, /* isOverloaded = */ true);
+    }
 
     // Handle __call metamethod
     if (metamethod)

@@ -78,3 +78,4 @@ bool isRequire(const Luau::AstExpr* expr);
 bool isMethod(const Luau::FunctionType* ftv);
 bool isOverloadedMethod(Luau::TypeId ty);
 std::optional<Luau::TypeId> findCallMetamethod(Luau::TypeId type);
+std::optional<Luau::TypeId> selectStringDispatchOverload(Luau::TypeId type, const Luau::AstExprCall* call);

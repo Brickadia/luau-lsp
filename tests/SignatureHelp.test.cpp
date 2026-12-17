@@ -247,7 +247,7 @@ TEST_CASE_FIXTURE(Fixture, "signature_help_on_callable_preserves_explicit_metame
     hoverParams.position = lsp::Position{marker.line + 2, 4};
     auto hoverBefore = workspace.hover(hoverParams, nullptr);
     REQUIRE(hoverBefore);
-    CHECK_EQ(hoverBefore->contents.value, codeBlock("luau", "function mt:__call(self: any, value: string): ()"));
+    CHECK_EQ(hoverBefore->contents.value, codeBlock("luau", "function mt:__call(value: string): ()"));
 
     lsp::SignatureHelpParams params;
     params.textDocument = lsp::TextDocumentIdentifier{uri};
@@ -485,12 +485,11 @@ TEST_CASE_FIXTURE(Fixture, "signature_help_does_not_show_first_argument_on_metho
     REQUIRE(result);
     REQUIRE_EQ(result->signatures.size(), 1);
 
-    // TODO: would be nice if this was just `bar(number): boolean` https://github.com/JohnnyMorganz/luau-lsp/issues/1250#issuecomment-3592436704
-    CHECK_EQ(result->signatures[0].label, "function foo:bar(any, number): boolean");
+    CHECK_EQ(result->signatures[0].label, "function foo:bar(number): boolean");
     REQUIRE(result->signatures[0].parameters);
     REQUIRE_EQ(result->signatures[0].parameters->size(), 1);
 
-    CHECK_EQ(std::get<std::vector<size_t>>(result->signatures[0].parameters->at(0).label), std::vector<size_t>{22, 28});
+    CHECK_EQ(std::get<std::vector<size_t>>(result->signatures[0].parameters->at(0).label), std::vector<size_t>{17, 23});
 }
 
 TEST_CASE_FIXTURE(Fixture, "signature_help_highlights_param_with_union_type_containing_exported_module_table_type")
@@ -567,6 +566,108 @@ TEST_CASE_FIXTURE(Fixture, "signature_help_highlights_param_with_intersection_ty
     REQUIRE_EQ(result->signatures[0].parameters->size(), 1);
 
     CHECK(std::holds_alternative<std::vector<size_t>>(result->signatures[0].parameters->at(0).label));
+}
+
+TEST_CASE_FIXTURE(Fixture, "signature_help_reads_builtin_arg_names_and_function_documentation_params")
+{
+    client->documentation["@luau/global/string.find"] = Luau::FunctionDocumentation{
+        "Finds a pattern in a string.",
+        {
+            {"s", "The string."},
+            {"pattern", "The pattern."},
+            {"init", "Where to start."},
+            {"plain", "Plain text search."},
+        },
+        {"Match start.", "Match end."},
+    };
+
+    auto [source, marker] = sourceWithMarker(R"(
+        string.find(|)
+    )");
+
+    auto uri = newDocument("foo.luau", source);
+
+    lsp::SignatureHelpParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.signatureHelp(params, nullptr);
+    REQUIRE(result);
+    REQUIRE_EQ(result->signatures.size(), 1);
+    CHECK(result->signatures[0].label.find("s: string") != std::string::npos);
+    CHECK(result->signatures[0].label.find("pattern: string") != std::string::npos);
+    CHECK(result->signatures[0].label.find("init: number?") != std::string::npos);
+    CHECK(result->signatures[0].label.find("plain: boolean?") != std::string::npos);
+    CHECK_EQ(result->signatures[0].documentation->value, "Finds a pattern in a string.");
+    REQUIRE(result->signatures[0].parameters);
+    REQUIRE_EQ(result->signatures[0].parameters->size(), 4);
+    CHECK_EQ(result->signatures[0].parameters->at(0).documentation->value, "The string.");
+    CHECK_EQ(result->signatures[0].parameters->at(1).documentation->value, "The pattern.");
+    CHECK_EQ(result->signatures[0].parameters->at(2).documentation->value, "Where to start.");
+    CHECK_EQ(result->signatures[0].parameters->at(3).documentation->value, "Plain text search.");
+}
+
+TEST_CASE_FIXTURE(Fixture, "signature_help_maps_method_function_documentation_without_self")
+{
+    loadDefinition("@test", R"(
+        declare extern type Widget with
+            function SetValue(self, value: number): ()
+        end
+        declare widget: Widget
+    )");
+
+    client->documentation["@test/globaltype/Widget.SetValue"] = Luau::FunctionDocumentation{
+        "Sets the value.",
+        {{"value", "The new value."}},
+        {},
+    };
+
+    auto [source, marker] = sourceWithMarker(R"(
+        widget:SetValue(|)
+    )");
+
+    auto uri = newDocument("foo.luau", source);
+
+    lsp::SignatureHelpParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.signatureHelp(params, nullptr);
+    REQUIRE(result);
+    REQUIRE_EQ(result->signatures.size(), 1);
+    CHECK_EQ(result->signatures[0].documentation->value, "Sets the value.");
+    REQUIRE(result->signatures[0].parameters);
+    REQUIRE_EQ(result->signatures[0].parameters->size(), 1);
+    CHECK_EQ(result->signatures[0].parameters->at(0).documentation->value, "The new value.");
+}
+
+TEST_CASE_FIXTURE(Fixture, "signature_help_hides_explicit_self_param_on_table_type_method")
+{
+    loadDefinition("@test", R"(
+        export type Operation<G, I, E> = {
+            read Intercept: (self: Operation<G, I, E>, handler: (event: I) -> ()) -> (),
+        }
+        declare Player: {
+            read Chat: Operation<number, string, boolean>,
+        }
+    )");
+
+    auto [source, marker] = sourceWithMarker(R"(
+        Player.Chat:Intercept(|)
+    )");
+
+    auto uri = newDocument("foo.luau", source);
+
+    lsp::SignatureHelpParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.signatureHelp(params, nullptr);
+    REQUIRE(result);
+    REQUIRE_EQ(result->signatures.size(), 1);
+    CHECK_EQ(result->signatures[0].label, "function Operation:Intercept(handler: (event: string) -> ()): ()");
+    REQUIRE(result->signatures[0].parameters);
+    REQUIRE_EQ(result->signatures[0].parameters->size(), 1);
 }
 
 TEST_SUITE_END();

@@ -3,8 +3,211 @@
 #include "Luau/AstQuery.h"
 #include "Luau/Module.h"
 #include "Luau/ToString.h"
+#include "Luau/VisitType.h"
 #include "LSP/LuauExt.hpp"
+#include "LSP/Utils.hpp"
 #include "LSP/DocumentationParser.hpp"
+
+// Prints a named table or non-table alias as its own definition. The options keep nested aliases unexpanded.
+static std::string toStringOwnFields(Luau::TypeId ty, Luau::ToStringOptions& opts)
+{
+    ty = Luau::follow(ty);
+
+    if (auto ttv = Luau::get<Luau::TableType>(ty); ttv && ttv->name)
+    {
+        Luau::TableType fields = *ttv;
+        fields.name = std::nullopt;
+        fields.syntheticName = std::nullopt;
+        fields.instantiatedTypeParams.clear();
+        fields.instantiatedTypePackParams.clear();
+
+        Luau::Type unnamed{Luau::TypeVariant{std::move(fields)}};
+        return Luau::toString(&unnamed, opts);
+    }
+
+    if (ty->aliasOrigin)
+    {
+        Luau::Type unaliased{ty->ty};
+        unaliased.documentationSymbol = ty->documentationSymbol;
+        return Luau::toString(&unaliased, opts);
+    }
+
+    return Luau::toString(ty, opts);
+}
+
+// Writes the declaration of a named table: its name, and its own fields.
+static std::string toStringDeclaration(Luau::TypeId ty, Luau::ToStringOptions& opts)
+{
+    return "type " + Luau::toString(ty, opts) + " = " + toStringOwnFields(ty, opts);
+}
+
+// Finds the one named table a type holds, through being optional and through lists.
+static std::optional<Luau::TypeId> findHeldTable(Luau::TypeId ty)
+{
+    for (int depth = 0; depth < 8; ++depth)
+    {
+        ty = Luau::follow(ty);
+
+        if (auto utv = Luau::get<Luau::UnionType>(ty))
+        {
+            std::optional<Luau::TypeId> only;
+
+            for (Luau::TypeId option : utv->options)
+            {
+                option = Luau::follow(option);
+
+                if (Luau::isNil(option))
+                    continue;
+
+                if (only)
+                    return std::nullopt;
+
+                only = option;
+            }
+
+            if (!only)
+                return std::nullopt;
+
+            ty = *only;
+            continue;
+        }
+
+        auto ttv = Luau::get<Luau::TableType>(ty);
+
+        if (!ttv)
+            return std::nullopt;
+
+        if (ttv->name)
+            return ty;
+
+        if (!ttv->indexer || !ttv->props.empty())
+            return std::nullopt;
+
+        ty = ttv->indexer->indexResultType;
+    }
+
+    return std::nullopt;
+}
+
+// Finds the table type a literal is expected to be. Of several, the one whose string constants the literal's fields match.
+static std::optional<Luau::TypeId> findExpectedTable(Luau::TypeId expected, const Luau::AstExprTable* literal)
+{
+    expected = Luau::follow(expected);
+    std::vector<Luau::TypeId> tables;
+
+    if (auto utv = Luau::get<Luau::UnionType>(expected))
+    {
+        for (Luau::TypeId option : utv->options)
+        {
+            option = Luau::follow(option);
+
+            if (Luau::get<Luau::TableType>(option))
+                tables.push_back(option);
+        }
+    }
+    else if (Luau::get<Luau::TableType>(expected))
+    {
+        tables.push_back(expected);
+    }
+
+    if (tables.size() == 1)
+        return tables[0];
+
+    std::optional<Luau::TypeId> match;
+
+    for (Luau::TypeId table : tables)
+    {
+        auto ttv = Luau::get<Luau::TableType>(table);
+        bool fits = true;
+        bool told = false;
+
+        for (const auto& item : literal->items)
+        {
+            auto key = item.key ? item.key->as<Luau::AstExprConstantString>() : nullptr;
+            auto value = item.value ? item.value->as<Luau::AstExprConstantString>() : nullptr;
+
+            if (!key || !value)
+                continue;
+
+            auto prop = ttv->props.find(std::string(key->value.data, key->value.size));
+
+            if (prop == ttv->props.end() || !prop->second.readTy)
+                continue;
+
+            auto singleton = Luau::get<Luau::SingletonType>(Luau::follow(*prop->second.readTy));
+            auto constant = singleton ? Luau::get<Luau::StringSingleton>(singleton) : nullptr;
+
+            if (!constant)
+                continue;
+
+            if (constant->value == std::string(value->value.data, value->value.size))
+                told = true;
+            else
+                fits = false;
+        }
+
+        if (!fits || !told)
+            continue;
+
+        if (match)
+            return std::nullopt;
+
+        match = table;
+    }
+
+    return match;
+}
+
+// Finds generic and unsolved types. The type a generic call expects of an argument has them.
+struct UnresolvedTypeFinder : Luau::TypeOnceVisitor
+{
+    bool found = false;
+
+    UnresolvedTypeFinder()
+        : Luau::TypeOnceVisitor("UnresolvedTypeFinder", /* skipBoundTypes */ true)
+    {
+    }
+
+    bool visit(Luau::TypeId) override
+    {
+        return !found;
+    }
+
+    bool visit(Luau::TypeId, const Luau::GenericType&) override
+    {
+        found = true;
+        return false;
+    }
+
+    bool visit(Luau::TypeId, const Luau::FreeType&) override
+    {
+        found = true;
+        return false;
+    }
+
+    bool visit(Luau::TypeId, const Luau::BlockedType&) override
+    {
+        found = true;
+        return false;
+    }
+
+    bool visit(Luau::TypeId, const Luau::FunctionType&) override
+    {
+        return false;
+    }
+
+    bool visit(Luau::TypeId, const Luau::ExternType&) override
+    {
+        return false;
+    }
+};
+
+static bool isResolved(Luau::TypeId ty)
+{
+    UnresolvedTypeFinder finder;
+    finder.traverse(ty);
+    return !finder.found;
+}
 
 // Lifted from lutf8lib.cpp
 /*
@@ -93,12 +296,24 @@ static std::string toStringTypeFun(const std::string typeName, const Luau::TypeF
     return output;
 }
 
-
 struct DocumentationLocation
 {
     Luau::ModuleName moduleName;
     Luau::Location location;
 };
+
+static std::optional<DocumentationLocation> getPropertyDocumentationLocation(const PropLookup& lookup)
+{
+    auto definitionModuleName = Luau::getDefinitionModuleName(lookup.baseTableTy);
+    if (!definitionModuleName)
+        return std::nullopt;
+
+    if (lookup.property.location)
+        return DocumentationLocation{*definitionModuleName, *lookup.property.location};
+    if (lookup.property.typeLocation)
+        return DocumentationLocation{*definitionModuleName, *lookup.property.typeLocation};
+    return std::nullopt;
+}
 
 std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params, const LSPCancellationToken& cancellationToken)
 {
@@ -139,6 +354,21 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
     std::optional<Luau::TypeId> type = std::nullopt;
     std::optional<std::string> documentationSymbol = getDocumentationSymbolAtPosition(*sourceModule, *module, position);
     std::optional<DocumentationLocation> documentationLocation = std::nullopt;
+    std::optional<std::string> tableKeyName = std::nullopt;
+    // The named table a table literal under the cursor is expected to be.
+    std::optional<Luau::TypeId> literalTable = std::nullopt;
+    // The named table that the field or list literal under the cursor takes.
+    std::optional<Luau::TypeId> fieldTable = std::nullopt;
+    // A field's own documentation comment is more specific than its type's documentation.
+    bool documentationLocationIsField = false;
+
+    std::optional<std::vector<Luau::AstNode*>> cachedAncestry;
+    auto getAncestry = [&]() -> const std::vector<Luau::AstNode*>&
+    {
+        if (!cachedAncestry)
+            cachedAncestry = Luau::findAstAncestryOfPosition(*sourceModule, position);
+        return *cachedAncestry;
+    };
 
     if (auto ref = node->as<Luau::AstTypeReference>())
     {
@@ -204,24 +434,59 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
     }
     else if (auto expr = exprOrLocal.getExpr())
     {
-        auto ancestry = Luau::findAstAncestryOfPosition(*sourceModule, position);
+        const auto& ancestry = getAncestry();
         auto parentNode = ancestry.size() >= 2 ? ancestry.at(ancestry.size() - 2) : nullptr;
 
-        // Special case, we want to check if there is a parent in the ancestry, and if it is an AstTable
-        // If so, and we are hovering over a prop, we want to give type info for the assigned expression to the prop
-        // rather than just "string"
+        // A string key of a table literal shows the field it fills: the declared property of the table's expected
+        // type (with its documentation), else the type of the assigned value. Other keys get the normal hover.
         if (auto parent = parentNode ? parentNode->as<Luau::AstExprTable>() : nullptr)
         {
             for (const auto& [kind, key, value] : parent->items)
             {
-                if (key && key->location.contains(position))
+                if (!key || !key->location.contains(position))
+                    continue;
+
+                if (auto keyString = key->as<Luau::AstExprConstantString>())
                 {
-                    // Return type type of the value
-                    if (auto it = module->astTypes.find(value))
+                    tableKeyName = std::string(keyString->value.data, keyString->value.size);
+                    if (auto expectedType = module->astExpectedTypes.find(parent))
                     {
-                        type = *it;
+                        auto expectedTable = findExpectedTable(*expectedType, parent);
+                        auto props = lookupProp(expectedTable ? *expectedTable : Luau::follow(*expectedType), *tableKeyName);
+                        if (props.size() == 1 && props[0].property.readTy)
+                        {
+                            type = props[0].property.readTy;
+                            fieldTable = findHeldTable(*props[0].property.readTy);
+                            documentationLocation = getPropertyDocumentationLocation(props[0]);
+                            documentationLocationIsField = true;
+                        }
                     }
-                    break;
+
+                    if (!type)
+                    {
+                        if (auto it = module->astTypes.find(value))
+                            type = *it;
+                    }
+                }
+                break;
+            }
+        }
+
+        // A table literal shows the fields it may set, not the ones it does.
+        if (auto literal = expr->as<Luau::AstExprTable>(); literal && !tableKeyName)
+        {
+            if (auto expectedType = module->astExpectedTypes.find(literal))
+            {
+                auto expectedTable = findExpectedTable(*expectedType, literal);
+                if (expectedTable && Luau::get<Luau::TableType>(*expectedTable)->name)
+                {
+                    literalTable = expectedTable;
+                    type = expectedTable;
+                }
+                else if (expectedTable && isResolved(*expectedTable))
+                {
+                    type = expectedTable;
+                    fieldTable = findHeldTable(*expectedTable);
                 }
             }
         }
@@ -235,15 +500,12 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
                 auto indexName = index->index.value;
                 if (auto propInformation = lookupProp(parentType, indexName); !propInformation.empty())
                 {
-                    auto [baseTy, prop] = propInformation[0];
-                    if (propInformation.size() == 1 && prop.readTy)
-                        type = prop.readTy;
-                    if (auto definitionModuleName = Luau::getDefinitionModuleName(baseTy))
+                    if (propInformation.size() == 1 && propInformation[0].property.readTy)
+                        type = propInformation[0].property.readTy;
+                    if (auto location = getPropertyDocumentationLocation(propInformation[0]))
                     {
-                        if (prop.location)
-                            documentationLocation = {definitionModuleName.value(), prop.location.value()};
-                        else if (prop.typeLocation)
-                            documentationLocation = {definitionModuleName.value(), prop.typeLocation.value()};
+                        documentationLocation = location;
+                        documentationLocationIsField = true;
                     }
                 }
             }
@@ -253,17 +515,6 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
         if (auto local = expr->as<Luau::AstExprLocal>(); !documentationLocation.has_value() && local && local->local)
         {
             documentationLocation = {moduleName, local->local->location};
-        }
-
-        // Attempt to match an overload and show the matched overload signature, rather than all of possible overloads
-        if (auto call = parentNode ? parentNode->as<Luau::AstExprCall>() : nullptr; call && call->func == expr)
-        {
-            if (auto it = module->astOverloadResolvedTypes.find(call))
-            {
-                auto resolvedType = Luau::follow(*it);
-                if (Luau::get<Luau::FunctionType>(resolvedType))
-                    type = resolvedType;
-            }
         }
 
         if (!type)
@@ -287,6 +538,58 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
         return std::nullopt;
     type = Luau::follow(*type);
 
+    // At a call site, callable tables/extern types show their __call signature (without self), functions/overloads
+    // show their resolved overload/generic instantiation, and string-dispatch intersections pick the active overload.
+    std::optional<Luau::FunctionType> callSignature = std::nullopt;
+    if (!typeAliasInformation && !literalTable)
+    {
+        auto expr = exprOrLocal.getExpr();
+        const Luau::AstExprCall* activeCall = nullptr;
+        if (!tableKeyName && expr)
+        {
+            const auto& ancestry = getAncestry();
+            auto call = ancestry.size() >= 2 ? ancestry.at(ancestry.size() - 2)->as<Luau::AstExprCall>() : nullptr;
+            if (call && call->func == expr)
+                activeCall = call;
+        }
+
+        const bool isFunction = Luau::get<Luau::FunctionType>(*type) != nullptr;
+        const bool isIntersection = !isFunction && Luau::get<Luau::IntersectionType>(*type) != nullptr;
+        const std::optional<Luau::TypeId> callMetamethod = !isFunction && !isIntersection && activeCall ? findCallMetamethod(*type) : std::nullopt;
+
+        std::optional<Luau::TypeId> resolvedCallType = std::nullopt;
+        if (activeCall)
+        {
+            if (auto it = module->astOverloadResolvedTypes.find(activeCall))
+            {
+                auto resolvedType = Luau::follow(*it);
+                if (Luau::get<Luau::FunctionType>(resolvedType))
+                    resolvedCallType = resolvedType;
+            }
+        }
+
+        if (callMetamethod)
+        {
+            Luau::TypeId targetType = resolvedCallType ? *resolvedCallType : Luau::follow(*callMetamethod);
+            if (auto ftv = Luau::get<Luau::FunctionType>(targetType))
+            {
+                callSignature = *ftv;
+                callSignature->hasSelf = true;
+                type = targetType;
+                documentationSymbol = std::nullopt;
+            }
+        }
+        else if (resolvedCallType)
+        {
+            type = *resolvedCallType;
+        }
+        else if (isIntersection)
+        {
+            if (auto selected = selectStringDispatchOverload(*type, activeCall))
+                type = *selected;
+        }
+    }
+
     if (!documentationSymbol)
         documentationSymbol = type.value()->documentationSymbol;
 
@@ -296,14 +599,27 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
     opts.functionTypeArguments = true;
     opts.hideNamedFunctionTypeParameters = false;
     opts.hideTableKind = !config.hover.showTableKinds;
+    opts.hideTableAliasExpansions = true;
+    opts.declarationOrder = true;
+    opts.maxTypeLength = 0;
     opts.scope = scope;
-    std::string typeString = Luau::toString(*type, opts);
+    // A declaration shows its own fields. Anything that only has the type shows its name.
+    bool isDeclaration = typeAliasInformation || node->is<Luau::AstTypeTable>();
+    std::string typeString = isDeclaration ? toStringOwnFields(*type, opts) : Luau::toString(*type, opts);
 
     // If we have a function and its corresponding name
-    if (typeAliasInformation)
+    if (literalTable)
+    {
+        typeString = codeBlock("luau", toStringDeclaration(*literalTable, opts));
+    }
+    else if (typeAliasInformation)
     {
         auto [typeName, typeFun] = typeAliasInformation.value();
         typeString = codeBlock("luau", "type " + toStringTypeFun(typeName, typeFun) + " = " + typeString);
+    }
+    else if (tableKeyName)
+    {
+        typeString = codeBlock("luau", *tableKeyName + ": " + typeString);
     }
     else if (auto ftv = Luau::get<Luau::FunctionType>(*type))
     {
@@ -316,6 +632,9 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
         types::ToStringNamedFunctionOpts funcOpts;
         funcOpts.hideTableKind = !config.hover.showTableKinds;
         funcOpts.multiline = config.hover.multilineFunctionDefinitions;
+        funcOpts.hideSelf = callSignature.has_value();
+        if (callSignature)
+            ftv = &*callSignature;
         typeString = codeBlock("luau", types::toStringNamedFunction(module, ftv, name, scope, funcOpts));
     }
     else if (exprOrLocal.getLocal() || node->as<Luau::AstExprLocal>())
@@ -359,29 +678,32 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
         typeString = codeBlock("luau", typeString);
     }
 
-    if (std::optional<std::string> docs;
-        documentationSymbol && (docs = printDocumentation(client->documentation, *documentationSymbol)) && docs && !docs->empty())
+    auto printLocationDocumentation = [&]()
+    {
+        return documentationLocation ? printMoonwaveDocumentation(getComments(documentationLocation->moduleName, documentationLocation->location))
+                                     : std::string{};
+    };
+
+    std::string documentation = documentationLocationIsField ? printLocationDocumentation() : std::string{};
+    if (documentation.empty() && documentationSymbol)
+        documentation = printDocumentation(client->documentation, *documentationSymbol).value_or("");
+    if (documentation.empty())
+        documentation = getDocumentationForType(*type).value_or("");
+    if (documentation.empty())
+        documentation = getDocumentationForAstNode(moduleName, node, scope).value_or("");
+    if (documentation.empty() && !documentationLocationIsField)
+        documentation = printLocationDocumentation();
+
+    if (!documentation.empty())
     {
         typeString += kDocumentationBreaker;
-        typeString += *docs;
+        typeString += documentation;
     }
-    else if (auto documentation = getDocumentationForType(*type); documentation && !documentation->empty())
+
+    if (fieldTable)
     {
         typeString += kDocumentationBreaker;
-        typeString += *documentation;
-    }
-    else if (auto documentation = getDocumentationForAstNode(moduleName, node, scope); documentation && !documentation->empty())
-    {
-        typeString += kDocumentationBreaker;
-        typeString += *documentation;
-    }
-    else if (documentationLocation)
-    {
-        if (auto text = printMoonwaveDocumentation(getComments(documentationLocation->moduleName, documentationLocation->location)); !text.empty())
-        {
-            typeString += kDocumentationBreaker;
-            typeString += text;
-        }
+        typeString += codeBlock("luau", toStringDeclaration(*fieldTable, opts));
     }
 
     return lsp::Hover{{lsp::MarkupKind::Markdown, typeString}};

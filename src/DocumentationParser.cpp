@@ -65,9 +65,12 @@ void parseDocumentation(const std::vector<std::string>& documentationFiles, Luau
                     {
                         std::vector<Luau::FunctionParameterDocumentation> parameters;
                         std::vector<std::string> returns;
-                        for (auto& param : info.at("params"))
+                        if (info.contains("params"))
                         {
-                            parameters.push_back(parseDocumentationParameter(param));
+                            for (auto& param : info.at("params"))
+                            {
+                                parameters.push_back(parseDocumentationParameter(param));
+                            }
                         }
                         if (info.contains("returns"))
                             info.at("returns").get_to(returns);
@@ -95,9 +98,19 @@ void parseDocumentation(const std::vector<std::string>& documentationFiles, Luau
     }
 }
 
+static std::string resolveDocumentationText(const Luau::DocumentationDatabase& database, const std::string& textOrSymbol)
+{
+    if (textOrSymbol.empty())
+        return "";
+    if (auto resolved = printDocumentation(database, textOrSymbol, /* includeParamsAndReturns= */ false))
+        return *resolved;
+    return textOrSymbol;
+}
+
 /// Returns a markdown string of the provided documentation
 /// If we can't find any documentation for the given symbol, then we return nullopt
-std::optional<std::string> printDocumentation(const Luau::DocumentationDatabase& database, const Luau::DocumentationSymbol& symbol)
+std::optional<std::string> printDocumentation(
+    const Luau::DocumentationDatabase& database, const Luau::DocumentationSymbol& symbol, bool includeParamsAndReturns)
 {
     if (auto documentation = database.find(symbol))
     {
@@ -113,6 +126,58 @@ std::optional<std::string> printDocumentation(const Luau::DocumentationDatabase&
         else if (auto* func = documentation->get_if<Luau::FunctionDocumentation>())
         {
             result = func->documentation;
+            if (includeParamsAndReturns)
+            {
+                bool hasParamDocs = false;
+                for (const auto& param : func->parameters)
+                {
+                    if (!param.documentation.empty())
+                    {
+                        hasParamDocs = true;
+                        break;
+                    }
+                }
+
+                if (hasParamDocs)
+                {
+                    if (!result.empty())
+                        result += "\n\n";
+                    result += "**Parameters**\n";
+                    for (const auto& param : func->parameters)
+                    {
+                        auto paramDoc = resolveDocumentationText(database, param.documentation);
+                        if (paramDoc.empty())
+                            continue;
+                        if (!param.name.empty())
+                            result += "\n- `" + param.name + "` " + paramDoc;
+                        else
+                            result += "\n- " + paramDoc;
+                    }
+                }
+
+                bool hasReturnDocs = false;
+                for (const auto& ret : func->returns)
+                {
+                    if (!ret.empty())
+                    {
+                        hasReturnDocs = true;
+                        break;
+                    }
+                }
+
+                if (hasReturnDocs)
+                {
+                    if (!result.empty())
+                        result += "\n\n";
+                    result += "**Returns**\n";
+                    for (const auto& ret : func->returns)
+                    {
+                        auto retDoc = resolveDocumentationText(database, ret);
+                        if (!retDoc.empty())
+                            result += "\n- " + retDoc;
+                    }
+                }
+            }
             if (!func->learnMoreLink.empty())
                 result += "\n\n[Learn More](" + func->learnMoreLink + ")";
             if (!func->codeSample.empty())
@@ -123,7 +188,7 @@ std::optional<std::string> printDocumentation(const Luau::DocumentationDatabase&
             if (overloaded->overloads.size() > 0)
             {
                 // Use the first overload
-                if (auto firstOverloadDocs = printDocumentation(database, overloaded->overloads.begin()->second))
+                if (auto firstOverloadDocs = printDocumentation(database, overloaded->overloads.begin()->second, includeParamsAndReturns))
                     result = *firstOverloadDocs;
 
                 auto remainingOverloads = overloaded->overloads.size() - 1;
@@ -139,6 +204,44 @@ std::optional<std::string> printDocumentation(const Luau::DocumentationDatabase&
                 result += "\n\n" + codeBlock("luau", tbl->codeSample);
         }
         return result;
+    }
+
+    return std::nullopt;
+}
+
+std::optional<std::string> printParameterDocumentation(
+    const Luau::DocumentationDatabase& database, const Luau::DocumentationSymbol& symbol, size_t paramIndex, bool hasSelfArgName)
+{
+    if (auto docs = printDocumentation(database, symbol + "/param/" + std::to_string(paramIndex), /* includeParamsAndReturns= */ false))
+        return docs;
+
+    auto documentation = database.find(symbol);
+    if (!documentation)
+        return std::nullopt;
+
+    const auto* func = documentation->get_if<Luau::FunctionDocumentation>();
+    if (!func || func->parameters.empty())
+        return std::nullopt;
+
+    size_t docIdx = paramIndex;
+    if (hasSelfArgName && func->parameters[0].name != "self")
+    {
+        if (paramIndex == 0)
+            return std::nullopt;
+        docIdx = paramIndex - 1;
+    }
+
+    if (docIdx < func->parameters.size())
+    {
+        auto paramDoc = resolveDocumentationText(database, func->parameters[docIdx].documentation);
+        if (!paramDoc.empty())
+            return paramDoc;
+    }
+    else if (func->parameters.back().name == "...")
+    {
+        auto paramDoc = resolveDocumentationText(database, func->parameters.back().documentation);
+        if (!paramDoc.empty())
+            return paramDoc;
     }
 
     return std::nullopt;

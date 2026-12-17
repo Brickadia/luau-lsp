@@ -19,7 +19,12 @@ void parseDocumentation(const std::vector<std::string>& documentationFiles, Luau
 
 /// Returns a markdown string of the provided documentation
 /// If we can't find any documentation for the given symbol, then we return nullopt
-std::optional<std::string> printDocumentation(const Luau::DocumentationDatabase& database, const Luau::DocumentationSymbol& symbol);
+std::optional<std::string> printDocumentation(
+    const Luau::DocumentationDatabase& database, const Luau::DocumentationSymbol& symbol, bool includeParamsAndReturns = true);
+
+/// Returns a markdown string for a function parameter, checking both `<symbol>/param/<idx>` and `FunctionDocumentation::parameters`
+std::optional<std::string> printParameterDocumentation(const Luau::DocumentationDatabase& database, const Luau::DocumentationSymbol& symbol,
+    size_t paramIndex, bool hasSelfArgName = false);
 
 /// Returns a markdown string of moonwave-parsed comments
 std::string printMoonwaveDocumentation(const std::vector<std::string>& comments);

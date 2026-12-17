@@ -2155,4 +2155,68 @@ TEST_CASE_FIXTURE(FragmentAutocompleteFixture, "fragment_autocomplete_is_not_use
     completeAfterRequiredModuleIsErased(this, /* reportDeleted= */ false);
 }
 
+TEST_CASE_FIXTURE(Fixture, "method_completion_detail_hides_self_and_shows_named_params")
+{
+    loadDefinition("@test", R"(
+        export type Operation<G, I, E> = {
+            read Intercept: (self: Operation<G, I, E>, handler: (event: I) -> ()) -> (),
+        }
+        declare Player: {
+            read Chat: Operation<number, string, boolean>,
+        }
+    )");
+
+    auto [source, marker] = sourceWithMarker(R"(
+        Player.Chat:Inter|
+    )");
+
+    auto uri = newDocument("foo.luau", source);
+
+    lsp::CompletionParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.completion(params, nullptr);
+    auto item = requireItem(result, "Intercept");
+
+    REQUIRE(item.detail);
+    CHECK_EQ(*item.detail, "(handler: (event: string) -> ()): ()");
+}
+
+TEST_CASE_FIXTURE(Fixture, "dot_completion_on_method_rewrites_dot_to_colon")
+{
+    enableSnippetSupport(client->capabilities);
+    client->globalConfig.completion.addParentheses = true;
+    client->globalConfig.completion.fillCallArguments = true;
+
+    loadDefinition("@test", R"(
+        export type PlayerChatIntercept = {
+            read message: string,
+            read Cancel: (self: PlayerChatIntercept) -> (),
+        }
+        declare event: PlayerChatIntercept
+    )");
+
+    auto [source, marker] = sourceWithMarker(R"(
+        event.C|
+    )");
+
+    auto uri = newDocument("foo.luau", source);
+
+    lsp::CompletionParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.completion(params, nullptr);
+    auto item = requireItem(result, "Cancel");
+
+    REQUIRE(item.detail);
+    CHECK_EQ(*item.detail, "(): ()");
+    REQUIRE(item.labelDetails);
+    CHECK_EQ(item.labelDetails->detail, "()");
+    REQUIRE(item.insertText);
+    CHECK_EQ(*item.insertText, "Cancel()$0");
+    REQUIRE_EQ(item.additionalTextEdits.size(), 1);
+    CHECK_EQ(item.additionalTextEdits[0].newText, ":");
+}
 TEST_SUITE_END();

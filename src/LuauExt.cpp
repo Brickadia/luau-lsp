@@ -72,6 +72,7 @@ std::string toStringNamedFunction(const Luau::ModulePtr& module, const Luau::Fun
     opts.hideTableKind = stringOpts.hideTableKind;
     opts.useLineBreaks = stringOpts.multiline;
     opts.hideFunctionSelfArgument = stringOpts.hideSelf;
+    opts.maxTypeLength = 0;
     if (scope)
         opts.scope = *scope;
     auto functionString = Luau::toStringNamedFunction("", *ftv, opts);
@@ -848,4 +849,69 @@ std::optional<Luau::TypeId> findCallMetamethod(Luau::TypeId type)
     }
 
     return std::nullopt;
+}
+
+std::optional<Luau::TypeId> selectStringDispatchOverload(Luau::TypeId type, const Luau::AstExprCall* call)
+{
+    type = Luau::follow(type);
+    if (!Luau::get<Luau::IntersectionType>(type))
+        return std::nullopt;
+
+    std::vector<Luau::TypeId> parts = Luau::flattenIntersection(type);
+    if (parts.size() < 2)
+        return std::nullopt;
+
+    std::optional<std::string_view> callArgLiteral;
+    if (call && call->args.size >= 1)
+    {
+        if (auto str = call->args.data[0]->as<Luau::AstExprConstantString>())
+            callArgLiteral = std::string_view(str->value.data, str->value.size);
+    }
+
+    std::optional<Luau::TypeId> matchedLiteral;
+    std::optional<Luau::TypeId> stringFallback;
+    bool hasLiteralOverload = false;
+
+    for (Luau::TypeId part : parts)
+    {
+        part = Luau::follow(part);
+        auto ftv = Luau::get<Luau::FunctionType>(part);
+        if (!ftv)
+            return std::nullopt;
+
+        auto argIt = Luau::begin(ftv->argTypes);
+        auto argEnd = Luau::end(ftv->argTypes);
+        if (argIt == argEnd)
+            return std::nullopt;
+
+        Luau::TypeId argTy = Luau::follow(*argIt);
+        ++argIt;
+        if (argIt != argEnd || argIt.tail().has_value())
+            return std::nullopt;
+
+        if (auto singleton = Luau::get<Luau::SingletonType>(argTy))
+        {
+            auto strSingleton = Luau::get<Luau::StringSingleton>(singleton);
+            if (!strSingleton)
+                return std::nullopt;
+            hasLiteralOverload = true;
+            if (callArgLiteral && strSingleton->value == *callArgLiteral)
+                matchedLiteral = part;
+        }
+        else if (auto prim = Luau::get<Luau::PrimitiveType>(argTy); prim && prim->type == Luau::PrimitiveType::String)
+        {
+            if (stringFallback)
+                return std::nullopt;
+            stringFallback = part;
+        }
+        else
+        {
+            return std::nullopt;
+        }
+    }
+
+    if (!hasLiteralOverload || !stringFallback)
+        return std::nullopt;
+
+    return matchedLiteral ? matchedLiteral : stringFallback;
 }

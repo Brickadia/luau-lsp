@@ -885,6 +885,19 @@ std::vector<lsp::CompletionItem> WorkspaceFolder::completion(const lsp::Completi
             }
         }
 
+        // Rewrite '.' to ':' when completing a method on a dot index
+        if (entry.replaceDotWithColon && entry.kind == Luau::AutocompleteEntryKind::Property && isIdentifier(name) && !result.ancestry.empty())
+        {
+            auto lastAst = result.ancestry.back();
+            if (auto indexName = lastAst->as<Luau::AstExprIndexName>(); indexName && indexName->op == '.')
+            {
+                item.additionalTextEdits.emplace_back(lsp::TextEdit{
+                    {textDocument->convertPosition(indexName->opPosition),
+                        textDocument->convertPosition(Luau::Position{indexName->opPosition.line, indexName->opPosition.column + 1})},
+                    ":"});
+            }
+        }
+
         // Handle if name is not an identifier
         if (entry.kind == Luau::AutocompleteEntryKind::Property && !isIdentifier(name))
         {
@@ -969,6 +982,14 @@ std::vector<lsp::CompletionItem> WorkspaceFolder::completion(const lsp::Completi
             if (auto ftv = Luau::get<Luau::FunctionType>(id);
                 ftv && entry.kind != Luau::AutocompleteEntryKind::GeneratedFunction && entry.kind != Luau::AutocompleteEntryKind::Type)
             {
+                Luau::ToStringOptions detailOpts;
+                detailOpts.functionTypeArguments = true;
+                detailOpts.hideFunctionSelfArgument = entry.indexedWithSelf;
+                detailOpts.hideNamedFunctionTypeParameters = false;
+                auto detailSignature = Luau::toStringNamedFunction("", *ftv, detailOpts);
+                replaceAll(detailSignature, "_: ", "");
+                item.detail = std::move(detailSignature);
+
                 // Compute label details and more detailed parentheses snippet
                 auto [detail, parenthesesSnippet] = computeLabelDetailsForFunction(entry, ftv);
                 item.labelDetails = {detail};
