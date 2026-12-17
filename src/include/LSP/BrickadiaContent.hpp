@@ -1,0 +1,284 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "LSP/ClientConfiguration.hpp"
+#include "LSP/TextDocument.hpp"
+#include "LSP/Uri.hpp"
+#include "Luau/Ast.h"
+#include "Luau/Module.h"
+#include "Protocol/Completion.hpp"
+#include "Protocol/Diagnostics.hpp"
+#include "Protocol/LanguageFeatures.hpp"
+#include "Protocol/Workspace.hpp"
+
+class WorkspaceFolder;
+
+enum class AssetIdCategory
+{
+    Definition,
+    Asset,
+};
+
+struct AssetIdTarget
+{
+    AssetIdCategory category = AssetIdCategory::Definition;
+    std::string name;
+    std::string displayType;
+    bool isArray = false;
+    bool includeSubtypes = false;
+    bool allowNativeNames = false;
+};
+
+struct AssetIdSite
+{
+    AssetIdTarget target;
+    bool isDefinitionSite = false;
+    std::optional<std::string> fieldName;
+};
+
+struct AssetIdResolution
+{
+    bool known = false;
+    std::string sourceDescription;
+};
+
+class BrickadiaContentIndex
+{
+public:
+    void setWorkspaceRoot(const Uri& rootUri);
+    void addDefinitionsFilePath(const std::string& resolvedPath);
+    void indexDefinitionsFile(const Luau::ModuleName& moduleName, const Luau::SourceModule& sourceModule);
+
+    bool updateDocument(const Uri& uri, const std::string& source);
+    bool closeDocument(const Uri& uri);
+    bool onDidChangeWatchedFile(const lsp::FileEvent& change);
+
+    bool hasDefinitions() const;
+
+    std::string buildRuntimeOverlayDefinitions(const std::unordered_set<std::string>& reservedTypeNames = {});
+
+    void completeAssetIds(const WorkspaceFolder& workspace, const TextDocument& textDocument, const Luau::SourceModule& sourceModule,
+        const Luau::ModulePtr& module, const Luau::ModulePtr& fallbackModule, Luau::Position position, const Uri& uri,
+        std::vector<lsp::CompletionItem>& items, const std::vector<Luau::AstNode*>* preferredAncestry = nullptr);
+
+    void collectDiagnostics(const WorkspaceFolder& workspace, const TextDocument& textDocument, const Luau::SourceModule& sourceModule,
+        const Luau::ModulePtr& module, const Uri& uri, std::vector<lsp::Diagnostic>& diagnostics);
+
+    std::optional<lsp::Hover> hoverAssetId(const WorkspaceFolder& workspace, const Luau::SourceModule& sourceModule, const Luau::ModulePtr& module,
+        const Luau::AstExprConstantString* stringExpr, const Uri& uri);
+
+    std::vector<lsp::Location> gotoDefinitionAssetId(const WorkspaceFolder& workspace, const Luau::SourceModule& sourceModule,
+        const Luau::ModulePtr& module, const Luau::ModulePtr& fallbackModule, const Luau::AstExprConstantString* stringExpr, const Uri& uri);
+
+private:
+    struct PropertyKey
+    {
+        Luau::ModuleName moduleName;
+        Luau::Location location;
+
+        bool operator==(const PropertyKey& other) const
+        {
+            return moduleName == other.moduleName && location == other.location;
+        }
+    };
+
+    struct PropertyKeyHash
+    {
+        size_t operator()(const PropertyKey& k) const;
+    };
+
+    struct PropertyParamKey
+    {
+        Luau::ModuleName moduleName;
+        Luau::Location location;
+        size_t paramIndex = 0;
+
+        bool operator==(const PropertyParamKey& other) const
+        {
+            return moduleName == other.moduleName && location == other.location && paramIndex == other.paramIndex;
+        }
+    };
+
+    struct PropertyParamKeyHash
+    {
+        size_t operator()(const PropertyParamKey& k) const;
+    };
+
+    struct GlobalParamKey
+    {
+        std::string name;
+        size_t paramIndex = 0;
+
+        bool operator==(const GlobalParamKey& other) const
+        {
+            return name == other.name && paramIndex == other.paramIndex;
+        }
+    };
+
+    struct GlobalParamKeyHash
+    {
+        size_t operator()(const GlobalParamKey& k) const;
+    };
+
+public:
+    enum class WireMode : uint8_t
+    {
+        None,
+        Input,
+        Output,
+    };
+
+    enum class DefMethod : uint8_t
+    {
+        Define,
+        Derive,
+        Copy,
+    };
+
+    struct ExtractedFieldSpec
+    {
+        std::string name;
+        std::string type;
+        std::string refType;
+        WireMode wire = WireMode::None;
+        bool isOverride = false;
+
+        bool operator==(const ExtractedFieldSpec& other) const
+        {
+            return name == other.name && type == other.type && refType == other.refType
+                && wire == other.wire && isOverride == other.isOverride;
+        }
+    };
+
+    struct ExtractedDefinition
+    {
+        std::string kind;
+        std::string id;
+        Luau::Location location;
+        DefMethod method = DefMethod::Define;
+        std::string sourceId;
+        bool isAbstract = false;
+        std::vector<ExtractedFieldSpec> fields;
+    };
+
+private:
+
+    struct PackageManifest
+    {
+        std::string id;
+        std::vector<std::string> dependencies;
+        std::filesystem::file_time_type mtime{};
+    };
+
+    struct PackageDiskCache
+    {
+        bool scanned = false;
+        bool isArchive = false;
+        std::filesystem::file_time_type mtime{};
+        std::unordered_map<std::string, std::vector<ExtractedDefinition>> fileDefinitions;
+    };
+
+    struct JsonIndexFile
+    {
+        std::filesystem::file_time_type mtime{};
+        bool exists = false;
+        std::unordered_map<std::string, std::vector<std::string>> assets;
+        std::vector<std::filesystem::path> packageSearchDirs;
+        std::unordered_map<std::string, ExtractedDefinition> fieldSchemas;
+    };
+
+    struct AssetRedirectsIniCache
+    {
+        std::string path;
+        std::filesystem::file_time_type mtime{};
+        bool searched = false;
+        bool loaded = false;
+        std::unordered_map<std::string, std::vector<std::string>> assets;
+        std::unordered_map<std::string, std::string> assetPaths;
+    };
+
+    struct DefinitionLocation
+    {
+        std::string filePath;
+        Luau::Location location;
+    };
+
+    struct VisibleIdSet
+    {
+        std::unordered_set<std::string> ids;
+        std::unordered_map<std::string, std::string> descriptions;
+        std::unordered_map<std::string, std::vector<DefinitionLocation>> locations;
+        std::string ownPackageId;
+        bool hasKnownBase = false;
+    };
+
+    Uri workspaceRoot;
+    std::vector<std::string> configuredDefinitionsPaths;
+
+    std::unordered_map<std::string, std::string> defTypeToContentKind;
+    std::unordered_map<std::string, std::string> contentKindToDefType;
+    std::unordered_map<std::string, AssetIdTarget> typeAliasTargets;
+    std::unordered_map<PropertyKey, AssetIdTarget, PropertyKeyHash> propertyTargets;
+    std::unordered_map<GlobalParamKey, AssetIdTarget, GlobalParamKeyHash> globalFunctionParamTargets;
+    std::unordered_map<PropertyParamKey, AssetIdTarget, PropertyParamKeyHash> propertyFunctionParamTargets;
+
+    std::unordered_map<std::string, std::string> filePathsByKey;
+    std::unordered_map<std::string, std::vector<ExtractedDefinition>> inMemoryFileDefinitions;
+    std::unordered_map<std::string, PackageDiskCache> packageDiskCaches;
+    std::unordered_map<std::string, PackageManifest> manifestCache;
+    std::unordered_map<std::string, JsonIndexFile> jsonIndexCache;
+    AssetRedirectsIniCache assetRedirectsIniCache;
+
+    std::optional<AssetIdTarget> extractAssetIdTarget(Luau::AstType* astType, bool allowArray) const;
+    std::optional<AssetIdTarget> lookupPropertyTarget(
+        const WorkspaceFolder& workspace, const Luau::ModuleName& moduleName, const Luau::Location& location) const;
+
+    std::optional<AssetIdSite> resolveAssetIdSite(const WorkspaceFolder& workspace, const std::vector<Luau::AstNode*>& ancestry,
+        const Luau::AstNode* targetNode, const Luau::SourceModule& sourceModule, const Luau::ModulePtr& module,
+        const Luau::ModulePtr& fallbackModule, const Uri& documentUri) const;
+
+    std::optional<Luau::TypeId> resolveExpectedTableType(const WorkspaceFolder& workspace, const Luau::AstExprTable* table,
+        const std::vector<Luau::AstNode*>& ancestry, size_t tableIndex, const Luau::ModulePtr& module, const Luau::ModulePtr& fallbackModule) const;
+
+    std::vector<std::filesystem::path> collectConfiguredSearchDirs() const;
+    void expandPackageDependencies(std::vector<std::filesystem::path>& packages, std::unordered_set<std::string>& seenPackages,
+        const std::vector<std::filesystem::path>& configuredSearchDirs);
+    void refreshExternalIndices(const Uri& documentUri);
+    void loadJsonIndexFile(const std::filesystem::path& jsonPath);
+    void loadAssetRedirectsIni(const std::filesystem::path& startDir);
+    const PackageDiskCache& ensurePackageScanned(const std::filesystem::path& packagePath);
+    std::optional<PackageManifest> readPackageManifest(const std::filesystem::path& packagePath);
+    std::optional<std::filesystem::path> findPackageInDirs(const std::vector<std::filesystem::path>& searchDirs, const std::string& depId);
+
+    VisibleIdSet collectVisibleIds(const AssetIdTarget& target, const Uri& documentUri);
+
+    static std::vector<ExtractedDefinition> extractDefinitionsFromSource(const std::string& source);
+    static std::string normalizePathKey(const std::filesystem::path& path);
+};
+
+struct BrickadiaResolvedTypes
+{
+    std::unordered_map<std::string, std::string> definitionFiles;
+    std::unordered_map<std::string, std::string> contentDefinitionFiles;
+    std::vector<std::string> documentationFiles;
+};
+
+std::optional<std::filesystem::path> discoverBrickadiaDefinitionFile(const std::filesystem::path& startDir, std::string_view fileName);
+std::optional<std::filesystem::path> discoverTerrainDefinitionFile(const std::filesystem::path& startDir);
+bool hasBrickadiaManifest(const std::filesystem::path& startDir);
+bool isBrickadiaWorkspace(const std::filesystem::path& startDir);
+
+BrickadiaResolvedTypes resolveWorkspaceTypeFiles(
+    const Uri& rootUri,
+    const std::unordered_map<std::string, std::string>& cliDefinitions,
+    const std::unordered_map<std::string, std::string>& cliContentDefinitions,
+    const std::vector<std::string>& cliDocumentationFiles,
+    const ClientTypesConfiguration& configTypes);

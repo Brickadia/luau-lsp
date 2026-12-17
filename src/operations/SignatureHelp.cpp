@@ -139,7 +139,7 @@ std::optional<lsp::SignatureHelp> WorkspaceFolder::signatureHelp(
         }
 
         if (std::optional<std::string> docs;
-            baseDocumentationSymbol && (docs = printDocumentation(client->documentation, *baseDocumentationSymbol, /* includeParamsAndReturns= */ false)) && docs)
+            baseDocumentationSymbol && (docs = printDocumentationForSymbol(*baseDocumentationSymbol, /* includeParamsAndReturns= */ false)) && docs)
             documentation.value = *docs;
         else if (ftv->definition && ftv->definition->definitionModuleName)
             documentation.value =
@@ -173,7 +173,7 @@ std::optional<lsp::SignatureHelp> WorkspaceFolder::signatureHelp(
             // TODO: parse moonwave docs for param documentation?
             lsp::MarkupContent parameterDocumentation{lsp::MarkupKind::Markdown, ""};
             if (baseDocumentationSymbol)
-                if (auto docs = printParameterDocumentation(client->documentation, *baseDocumentationSymbol, idx, hasSelfArgName))
+                if (auto docs = printParameterDocumentationForSymbol(*baseDocumentationSymbol, idx, hasSelfArgName))
                     parameterDocumentation.value = *docs;
 
             // Compute the label
@@ -207,7 +207,7 @@ std::optional<lsp::SignatureHelp> WorkspaceFolder::signatureHelp(
                 // TODO: parse moonwave docs for param documentation?
                 lsp::MarkupContent parameterDocumentation{lsp::MarkupKind::Markdown, ""};
                 if (baseDocumentationSymbol)
-                    if (auto docs = printParameterDocumentation(client->documentation, *baseDocumentationSymbol, idx, hasSelfArgName))
+                    if (auto docs = printParameterDocumentationForSymbol(*baseDocumentationSymbol, idx, hasSelfArgName))
                         parameterDocumentation.value = *docs;
 
                 // Compute the label

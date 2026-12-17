@@ -2,10 +2,11 @@
 #include "Flags.hpp"
 #include "Luau/TimeTrace.h"
 
+#include <algorithm>
+#include <cctype>
+#include <exception>
 #include <string>
 #include <variant>
-#include <exception>
-#include <algorithm>
 
 #include "LSP/Uri.hpp"
 #include "LSP/DocumentationParser.hpp"
@@ -44,12 +45,18 @@ LanguageServer::LanguageServer(LSPClient* aClient, std::optional<Luau::Config> a
 /// If no workspace is found, the file is attached to the null workspace
 WorkspaceFolderPtr LanguageServer::findWorkspace(const lsp::DocumentUri& file, bool shouldInitialize)
 {
-    if (file == nullWorkspace->rootUri)
+    auto maybeInitialize = [&](const WorkspaceFolderPtr& workspace)
     {
-        if (shouldInitialize)
-            nullWorkspace->lazyInitialize();
-        return nullWorkspace;
-    }
+        if (shouldInitialize && !workspace->isReady)
+        {
+            workspace->lazyInitialize();
+            updateExternalFileWatchers();
+        }
+        return workspace;
+    };
+
+    if (file == nullWorkspace->rootUri)
+        return maybeInitialize(nullWorkspace);
 
     WorkspaceFolderPtr bestWorkspace = nullptr;
     size_t length = 0;
@@ -58,7 +65,7 @@ WorkspaceFolderPtr LanguageServer::findWorkspace(const lsp::DocumentUri& file, b
     for (auto& workspace : workspaceFolders)
     {
         if (file == workspace->rootUri)
-            return workspace;
+            return maybeInitialize(workspace);
 
         // Check if the root uri is a prefix of the file
         auto prefixStr = workspace->rootUri.toString();
@@ -74,16 +81,10 @@ WorkspaceFolderPtr LanguageServer::findWorkspace(const lsp::DocumentUri& file, b
     }
 
     if (bestWorkspace)
-    {
-        if (shouldInitialize)
-            bestWorkspace->lazyInitialize();
-        return bestWorkspace;
-    }
+        return maybeInitialize(bestWorkspace);
 
     client->sendTrace("cannot find workspace for " + file.toString());
-    if (shouldInitialize)
-        nullWorkspace->lazyInitialize();
-    return nullWorkspace;
+    return maybeInitialize(nullWorkspace);
 }
 
 lsp::ServerCapabilities LanguageServer::getServerCapabilities()
@@ -766,6 +767,21 @@ void LanguageServer::onInitialized([[maybe_unused]] const lsp::InitializedParams
         if (!workspace->isReady)
             return;
 
+        if (oldConfig &&
+            (oldConfig->types.definitionFiles != config.types.definitionFiles ||
+                oldConfig->types.contentDefinitionFiles != config.types.contentDefinitionFiles ||
+                oldConfig->types.disabledGlobals != config.types.disabledGlobals || oldConfig->platform.type != config.platform.type))
+        {
+            reloadWorkspace(workspace);
+            return;
+        }
+
+        if (!oldConfig || oldConfig->types.documentationFiles != config.types.documentationFiles)
+        {
+            workspace->reloadDocumentation(config);
+            updateExternalFileWatchers();
+        }
+
         // Update the workspace setup with the new configuration
         workspace->setupWithConfiguration(config);
 
@@ -810,6 +826,12 @@ void LanguageServer::onInitialized([[maybe_unused]] const lsp::InitializedParams
         watchers.push_back(lsp::FileSystemWatcher{"**/.luaurc"});
         watchers.push_back(lsp::FileSystemWatcher{"**/.config.luau"});
         watchers.push_back(lsp::FileSystemWatcher{"**/*.{lua,luau}"});
+        watchers.push_back(lsp::FileSystemWatcher{"**/bundle.json"});
+        watchers.push_back(lsp::FileSystemWatcher{"**/Meta/Bundle.json"});
+        watchers.push_back(lsp::FileSystemWatcher{"**/*.brz"});
+        watchers.push_back(lsp::FileSystemWatcher{"**/BrickadiaContentIndex.json"});
+        watchers.push_back(lsp::FileSystemWatcher{"**/BrickadiaDocs.json"});
+        watchers.push_back(lsp::FileSystemWatcher{"**/Config/DefaultAssetRedirects.ini"});
         client->registerCapability(
             "didChangedWatchedFilesCapability", "workspace/didChangeWatchedFiles", lsp::DidChangeWatchedFilesRegistrationOptions{watchers});
     }
@@ -899,10 +921,11 @@ void LanguageServer::onDidChangeWorkspaceFolders(const lsp::DidChangeWorkspaceFo
                     return w.name == name;
                 }) != std::end(params.event.removed))
         {
+            auto removedUri = (*it)->rootUri;
             it = workspaceFolders.erase(it);
 
             // Remove the configuration information for this folder
-            client->removeConfiguration((*it)->rootUri);
+            client->removeConfiguration(removedUri);
         }
         else
         {
@@ -917,26 +940,220 @@ void LanguageServer::onDidChangeWorkspaceFolders(const lsp::DidChangeWorkspaceFo
         workspaceFolders.emplace_back(std::make_shared<WorkspaceFolder>(client, folder.name, folder.uri, defaultConfig));
         configItems.emplace_back(folder.uri);
     }
-    client->requestConfiguration(configItems);
+    if (!configItems.empty())
+        client->requestConfiguration(configItems);
+    updateExternalFileWatchers();
+}
+
+static bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+    {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
+}
+
+static bool isAutoDiscoveredDefinitionFilename(std::string_view filename)
+{
+    return equalsIgnoreCaseAscii(filename, "Brickadia.d.luau") || equalsIgnoreCaseAscii(filename, "BrickadiaContent.d.luau") ||
+           equalsIgnoreCaseAscii(filename, "Terrain.d.luau");
+}
+
+void LanguageServer::reloadWorkspace(const WorkspaceFolderPtr& workspace)
+{
+    client->sendLogMessage(lsp::MessageType::Info, "Reloading workspace " + workspace->name);
+
+    auto config = client->getConfiguration(workspace->rootUri);
+    auto managedFiles = workspace->fileResolver.managedFiles;
+
+    auto replacement = std::make_shared<WorkspaceFolder>(client, workspace->name, workspace->rootUri, defaultConfig);
+    replacement->hasConfiguration = workspace->hasConfiguration;
+    replacement->fileResolver.managedFiles = std::move(managedFiles);
+
+    if (workspace == nullWorkspace)
+    {
+        nullWorkspace = replacement;
+    }
+    else
+    {
+        for (auto& folder : workspaceFolders)
+        {
+            if (folder == workspace)
+            {
+                folder = replacement;
+                break;
+            }
+        }
+    }
+
+    if (workspace->isReady)
+    {
+        replacement->setupWithConfiguration(config);
+        replacement->isReady = true;
+        bool overlayDirty = false;
+        for (const auto& [uri, doc] : replacement->fileResolver.managedFiles)
+        {
+            if (replacement->brickadiaContent.updateDocument(uri, doc.getText()))
+                overlayDirty = true;
+        }
+        if (overlayDirty)
+            replacement->refreshRuntimeContentOverlay();
+        replacement->recomputeDiagnostics(config);
+        updateExternalFileWatchers();
+        client->refreshInlayHints();
+    }
+}
+
+void LanguageServer::updateExternalFileWatchers()
+{
+    if (!client->capabilities.workspace || !client->capabilities.workspace->didChangeWatchedFiles ||
+        !client->capabilities.workspace->didChangeWatchedFiles->dynamicRegistration ||
+        !client->capabilities.workspace->didChangeWatchedFiles->relativePatternSupport)
+        return;
+
+    std::vector<std::pair<Uri, std::string>> targets;
+    auto collect = [&](const WorkspaceFolderPtr& workspace)
+    {
+        if (!workspace || !workspace->isReady)
+            return;
+        for (const auto& target : workspace->getExternalWatchTargets())
+        {
+            if (std::find(targets.begin(), targets.end(), target) == targets.end())
+                targets.push_back(target);
+        }
+    };
+
+    collect(nullWorkspace);
+    for (const auto& workspace : workspaceFolders)
+        collect(workspace);
+
+    if (targets == registeredExternalWatchTargets)
+        return;
+
+    static constexpr const char* kExternalWatcherId = "externalTypeFilesWatcher";
+    if (!registeredExternalWatchTargets.empty())
+        client->unregisterCapability(kExternalWatcherId, "workspace/didChangeWatchedFiles");
+
+    registeredExternalWatchTargets = std::move(targets);
+    if (registeredExternalWatchTargets.empty())
+        return;
+
+    std::vector<lsp::FileSystemWatcher> watchers;
+    watchers.reserve(registeredExternalWatchTargets.size());
+    for (const auto& [baseUri, pattern] : registeredExternalWatchTargets)
+        watchers.push_back(lsp::FileSystemWatcher{lsp::RelativePattern{baseUri, pattern}});
+
+    client->registerCapability(kExternalWatcherId, "workspace/didChangeWatchedFiles", lsp::DidChangeWatchedFilesRegistrationOptions{watchers});
 }
 
 void LanguageServer::onDidChangeWatchedFiles(const lsp::DidChangeWatchedFilesParams& params)
 {
     Luau::DenseHashMap<WorkspaceFolderPtr, std::vector<lsp::FileEvent>> workspaceChanges{};
+    std::vector<WorkspaceFolderPtr> workspacesToReload;
+    std::vector<WorkspaceFolderPtr> workspacesToReloadDocs;
+
+    auto addUnique = [](std::vector<WorkspaceFolderPtr>& list, const WorkspaceFolderPtr& ws)
+    {
+        if (std::find(list.begin(), list.end(), ws) == list.end())
+            list.push_back(ws);
+    };
+
+    std::vector<WorkspaceFolderPtr> readyWorkspaces;
+    if (nullWorkspace && nullWorkspace->isReady)
+        readyWorkspaces.push_back(nullWorkspace);
+    for (const auto& ws : workspaceFolders)
+    {
+        if (ws && ws->isReady)
+            readyWorkspaces.push_back(ws);
+    }
 
     for (const auto& change : params.changes)
     {
-        auto workspace = findWorkspace(change.uri, /* shouldInitialize= */ false);
-        if (!workspace->isReady)
-            continue;
+        const std::string filename = change.uri.filename();
+        const bool isAutoDef = isAutoDiscoveredDefinitionFilename(filename);
+        const bool isAutoDocs = equalsIgnoreCaseAscii(filename, "BrickadiaDocs.json");
+        const bool isExternalIndex =
+            equalsIgnoreCaseAscii(filename, "BrickadiaContentIndex.json") || equalsIgnoreCaseAscii(filename, "DefaultAssetRedirects.ini");
 
-        if (!workspaceChanges.find(workspace))
-            workspaceChanges[workspace] = {};
-        workspaceChanges[workspace].push_back(change);
+        auto ownerWorkspace = findWorkspace(change.uri, /* shouldInitialize= */ false);
+
+        for (const auto& ws : readyWorkspaces)
+        {
+            if (ws->isDefinitionFile(change.uri))
+            {
+                if (change.type != lsp::FileChangeType::Changed || ws->hasDefinitionFileChangedOnDisk(change.uri))
+                    addUnique(workspacesToReload, ws);
+                continue;
+            }
+
+            if (isAutoDef && change.type != lsp::FileChangeType::Changed)
+            {
+                auto config = client->getConfiguration(ws->rootUri);
+                auto nextTypes = resolveWorkspaceTypeFiles(
+                    ws->rootUri, client->definitionsFiles, client->contentDefinitionsFiles, client->documentationFiles, config.types);
+                if (nextTypes.definitionFiles != ws->resolvedDefinitionsFiles ||
+                    nextTypes.contentDefinitionFiles != ws->resolvedContentDefinitionsFiles)
+                {
+                    addUnique(workspacesToReload, ws);
+                    continue;
+                }
+            }
+
+            if (ws->isDocumentationFile(change.uri))
+            {
+                addUnique(workspacesToReloadDocs, ws);
+                continue;
+            }
+
+            if (isAutoDocs && change.type != lsp::FileChangeType::Changed)
+            {
+                auto config = client->getConfiguration(ws->rootUri);
+                auto nextTypes = resolveWorkspaceTypeFiles(
+                    ws->rootUri, client->definitionsFiles, client->contentDefinitionsFiles, client->documentationFiles, config.types);
+                if (nextTypes.documentationFiles != ws->resolvedDocumentationFiles)
+                    addUnique(workspacesToReloadDocs, ws);
+            }
+
+            if (isExternalIndex && ws != ownerWorkspace)
+            {
+                if (!workspaceChanges.find(ws))
+                    workspaceChanges[ws] = {};
+                workspaceChanges[ws].push_back(change);
+            }
+        }
+
+        if (ownerWorkspace->isReady)
+        {
+            if (!workspaceChanges.find(ownerWorkspace))
+                workspaceChanges[ownerWorkspace] = {};
+            workspaceChanges[ownerWorkspace].push_back(change);
+        }
     }
 
+    for (const auto& ws : workspacesToReload)
+        reloadWorkspace(ws);
+
+    bool reloadedAnyDocs = false;
+    for (const auto& ws : workspacesToReloadDocs)
+    {
+        if (std::find(workspacesToReload.begin(), workspacesToReload.end(), ws) != workspacesToReload.end())
+            continue;
+        ws->reloadDocumentation(client->getConfiguration(ws->rootUri));
+        reloadedAnyDocs = true;
+    }
+    if (reloadedAnyDocs)
+        updateExternalFileWatchers();
+
     for (const auto& [workspace, changes] : workspaceChanges)
+    {
+        if (std::find(workspacesToReload.begin(), workspacesToReload.end(), workspace) != workspacesToReload.end())
+            continue;
         workspace->onDidChangeWatchedFiles(changes);
+    }
 }
 
 void LanguageServer::shutdown()

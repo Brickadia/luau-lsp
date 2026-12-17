@@ -1,6 +1,7 @@
 #pragma once
 #include <optional>
 #include <string>
+#include <variant>
 #include "Protocol/Structures.hpp"
 #include "nlohmann/json.hpp"
 
@@ -28,8 +29,44 @@ NLOHMANN_DEFINE_OPTIONAL(ConfigurationParams, items)
 using GetConfigurationResponse = std::vector<json>;
 
 using Pattern = std::string;
-using GlobPattern = Pattern; // | RelativePattern
 
+struct RelativePattern
+{
+    DocumentUri baseUri;
+    Pattern pattern;
+};
+NLOHMANN_DEFINE_OPTIONAL(RelativePattern, baseUri, pattern)
+
+using GlobPattern = std::variant<Pattern, RelativePattern>;
+} // namespace lsp
+
+namespace nlohmann
+{
+template<>
+struct adl_serializer<lsp::GlobPattern>
+{
+    static void to_json(json& j, const lsp::GlobPattern& data)
+    {
+        if (const auto* pattern = std::get_if<lsp::Pattern>(&data))
+            j = *pattern;
+        else if (const auto* rel = std::get_if<lsp::RelativePattern>(&data))
+            j = *rel;
+        else
+            j = nullptr;
+    }
+
+    static void from_json(const json& j, lsp::GlobPattern& data)
+    {
+        if (j.is_string())
+            data = j.get<lsp::Pattern>();
+        else if (j.is_object())
+            data = j.get<lsp::RelativePattern>();
+    }
+};
+} // namespace nlohmann
+
+namespace lsp
+{
 enum WatchKind
 {
     Create = 1,

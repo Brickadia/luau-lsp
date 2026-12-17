@@ -84,11 +84,14 @@ bool analyzeFile(
 {
     Luau::ModuleName name = workspace.fileResolver.getModuleName(Uri::file(path));
 
-    // Use checkStrict when annotating to retain type graphs needed by attachTypeData
-    Luau::CheckResult cr = annotate ? workspace.checkStrict(name, /* cancellationToken= */ nullptr, /* forAutocomplete= */ false)
-                                    : workspace.checkSimple(name, /* cancellationToken= */ nullptr);
+    // Use checkStrict when annotating or checking Brickadia AssetId references to retain expected type maps
+    const bool checkAssetIds = workspace.brickadiaContent.hasDefinitions();
+    Luau::CheckResult cr = (annotate || checkAssetIds)
+                               ? workspace.checkStrict(name, /* cancellationToken= */ nullptr, /* forAutocomplete= */ false)
+                               : workspace.checkSimple(name, /* cancellationToken= */ nullptr);
 
-    if (!workspace.frontend.getSourceModule(name))
+    auto sourceModule = workspace.frontend.getSourceModule(name);
+    if (!sourceModule)
     {
         std::cerr << "Error opening " << name << "\n";
         return false;
@@ -109,11 +112,30 @@ bool analyzeFile(
     reportedModules.insert(modulesInResult.begin(), modulesInResult.end());
 
     // For the human readable module name, we use a relative version
-    auto [_, relativePath] = getFilePath(&workspace.fileResolver, path);
+    auto [fileUri, relativePath] = getFilePath(&workspace.fileResolver, path);
     for (auto& error : cr.lintResult.errors)
         reportWarning(format, relativePath.c_str(), error);
     for (auto& warning : cr.lintResult.warnings)
         reportWarning(format, relativePath.c_str(), warning);
+
+    if (checkAssetIds)
+    {
+        TextDocumentPtr docPtr = workspace.fileResolver.getOrCreateTextDocumentFromModuleName(name);
+        if (docPtr)
+        {
+            std::vector<lsp::Diagnostic> assetDiags;
+            workspace.brickadiaContent.collectDiagnostics(
+                workspace, **docPtr, *sourceModule, workspace.getModule(name, false), fileUri, assetDiags);
+            for (const auto& diag : assetDiags)
+            {
+                const Luau::Location loc{(*docPtr)->convertPosition(diag.range.start), (*docPtr)->convertPosition(diag.range.end)};
+                const bool isError = diag.severity == lsp::DiagnosticSeverity::Error;
+                report(format, relativePath.c_str(), loc, isError ? "TypeError" : "UnknownAssetId", diag.message.c_str());
+                if (isError)
+                    ++reportedErrors;
+            }
+        }
+    }
 
     if (annotate)
     {
@@ -175,6 +197,10 @@ void applySettings(const std::string& settingsContents, CliClient& client)
     // Merge definitions from settings into client.definitionsFiles
     for (const auto& pair : client.globalConfig.types.definitionFiles)
         client.definitionsFiles.insert(pair);
+    for (const auto& pair : client.globalConfig.types.contentDefinitionFiles)
+        client.contentDefinitionsFiles.insert(pair);
+    for (const auto& doc : client.globalConfig.types.documentationFiles)
+        client.documentationFiles.push_back(doc);
 
     // Process any fflags
     registerFastFlagsCLI(client.globalConfig.fflags.override);
@@ -184,11 +210,11 @@ void applySettings(const std::string& settingsContents, CliClient& client)
                      "`--no-flags-enabled` to configure this.\n";
 }
 
-std::unordered_map<std::string, std::string> processDefinitionsFilePaths(const argparse::ArgumentParser& program)
+std::unordered_map<std::string, std::string> processDefinitionsFilePaths(const argparse::ArgumentParser& program, const std::string& argument)
 {
     std::unordered_map<std::string, std::string> definitionsFiles{};
     size_t backwardsCompatibilityNameSuffix = 0;
-    for (const auto& definition : program.get<std::vector<std::string>>("--definitions"))
+    for (const auto& definition : program.get<std::vector<std::string>>(argument))
     {
         std::string packageName = definition;
         std::string filePath = definition;
@@ -252,6 +278,8 @@ int startAnalyze(const argparse::ArgumentParser& program)
     client.globalConfig.ignoreGlobs.insert(client.globalConfig.ignoreGlobs.end(), cliIgnoreGlobs.begin(), cliIgnoreGlobs.end());
     for (const auto& [key, value] : processDefinitionsFilePaths(program))
         client.definitionsFiles.insert_or_assign(key, value);
+    for (const auto& [key, value] : processDefinitionsFilePaths(program, "--content-definitions"))
+        client.contentDefinitionsFiles.insert_or_assign(key, value);
 
     auto filesArg = program.present<std::vector<std::string>>("files");
     if (!filesArg || filesArg->empty())

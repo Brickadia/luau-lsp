@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <optional>
 #include <unordered_map>
 #include <iostream>
@@ -341,5 +342,24 @@ std::optional<std::string> WorkspaceFileResolver::getEnvironmentForModule(const 
 {
     if (isPluginFile(name))
         return "LSPPlugin";
-    return std::nullopt;
+
+    const bool hasContentDefs = hasContentDefinitions;
+    if (!hasContentDefs && runtimeEnvironmentOverride.empty())
+        return std::nullopt;
+
+    if (hasContentDefs)
+    {
+        auto uri = getUri(name);
+        if (uri.scheme == "file")
+        {
+            for (const auto& segment : std::filesystem::path(uri.fsPath()).parent_path())
+                if (segment == "define")
+                    return ContentEnvironment;
+        }
+    }
+
+    if (!runtimeEnvironmentOverride.empty())
+        return runtimeEnvironmentOverride;
+
+    return RuntimeEnvironment;
 }

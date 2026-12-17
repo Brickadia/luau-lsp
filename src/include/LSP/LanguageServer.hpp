@@ -71,6 +71,8 @@ private:
     bool allWorkspacesReceivedConfiguration() const;
     void clearCancellationToken(const json_rpc::JsonRpcMessage& msg);
     std::optional<json_rpc::JsonRpcMessage> popMessage();
+    void reloadWorkspace(const WorkspaceFolderPtr& workspace);
+    void updateExternalFileWatchers();
 
     lsp::InitializeResult onInitialize(const lsp::InitializeParams& params);
     void onInitialized([[maybe_unused]] const lsp::InitializedParams& params);
@@ -99,4 +101,5 @@ private:
     std::queue<json_rpc::JsonRpcMessage> messages;
     Thread messageProcessorThread;
     std::unordered_map<id_type, LSPCancellationToken> cancellationTokens;
+    std::vector<std::pair<Uri, std::string>> registeredExternalWatchTargets;
 };

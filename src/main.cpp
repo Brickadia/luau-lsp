@@ -1,4 +1,5 @@
 #include "Flags.hpp"
+#include "LSP/BrickadiaContent.hpp"
 #include "LSP/LanguageServer.hpp"
 #include "LSP/DocumentationParser.hpp"
 #include "Analyze/AnalyzeCli.hpp"
@@ -86,6 +87,7 @@ int startLanguageServer(const argparse::ArgumentParser& program)
 #endif
 
     auto definitionsFiles = processDefinitionsFilePaths(program);
+    auto contentDefinitionsFiles = processDefinitionsFilePaths(program, "--content-definitions");
     auto documentationFiles = program.get<std::vector<std::string>>("--docs");
     auto baseLuaurc = program.present<std::string>("--base-luaurc");
     auto transportPipeFile = program.present<std::string>("--pipe");
@@ -133,8 +135,8 @@ int startLanguageServer(const argparse::ArgumentParser& program)
 
     LSPClient client{std::move(transport)};
     client.definitionsFiles = definitionsFiles;
+    client.contentDefinitionsFiles = contentDefinitionsFiles;
     client.documentationFiles = documentationFiles;
-    parseDocumentation(documentationFiles, client.documentation, &client);
 
     // Parse LSP Settings
     if (auto settingsPath = program.present<std::string>("--settings"))
@@ -238,6 +240,11 @@ int main(int argc, char** argv)
         .default_value<std::vector<std::string>>({})
         .append()
         .metavar("@NAME=PATH");
+    analyze_command.add_argument("--content-definitions")
+        .help("A path to a definitions file of Brickadia's content define stage, used for scripts in a define folder")
+        .default_value<std::vector<std::string>>({})
+        .append()
+        .metavar("@NAME=PATH");
     analyze_command.add_argument("--ignore")
         .help("file glob pattern for ignoring error outputs")
         .default_value<std::vector<std::string>>({})
@@ -256,6 +263,11 @@ int main(int argc, char** argv)
     lsp_command.add_parents(parent_parser);
     lsp_command.add_argument("--definitions")
         .help("path to a Luau definitions file to load into the global namespace")
+        .default_value<std::vector<std::string>>({})
+        .append()
+        .metavar("@NAME=PATH");
+    lsp_command.add_argument("--content-definitions")
+        .help("path to a definitions file of Brickadia's content define stage, used for scripts in a define folder")
         .default_value<std::vector<std::string>>({})
         .append()
         .metavar("@NAME=PATH");
@@ -291,9 +303,15 @@ int main(int argc, char** argv)
         .default_value("json");
     require_graph_command.add_argument("files").help("files to compute a dependency graph for").remaining();
 
+    // Workspace detection arguments
+    argparse::ArgumentParser detect_command("detect");
+    detect_command.add_description("Exit 0 if any given path is inside a Brickadia workspace, 1 otherwise");
+    detect_command.add_argument("paths").help("workspace paths to inspect").remaining();
+
     program.add_subparser(analyze_command);
     program.add_subparser(lsp_command);
     program.add_subparser(require_graph_command);
+    program.add_subparser(detect_command);
 
     try
     {
@@ -336,9 +354,21 @@ int main(int argc, char** argv)
         processFFlags(require_graph_command);
         return startRequireGraph(require_graph_command);
     }
+    else if (program.is_subcommand_used("detect"))
+    {
+        if (auto paths = detect_command.present<std::vector<std::string>>("paths"))
+        {
+            for (const auto& path : *paths)
+            {
+                if (isBrickadiaWorkspace(std::filesystem::path(path)))
+                    return 0;
+            }
+        }
+        return 1;
+    }
 
     // No sub-command specified
-    std::cerr << "Specify a particular mode to run the program (analyze/lsp/require-graph)" << '\n';
+    std::cerr << "Specify a particular mode to run the program (analyze/lsp/require-graph/detect)" << '\n';
     std::cerr << program;
     return 1;
 }

@@ -199,14 +199,14 @@ void LSPClient::requestConfiguration(const std::vector<lsp::DocumentUri>& uris)
                     if (!configIt->is_null())
                         config = *configIt;
 
-                    ClientConfiguration* oldConfig = nullptr;
+                    std::optional<ClientConfiguration> oldConfig;
                     if (auto it = configStore.find(uri); it != configStore.end())
-                        oldConfig = &it->second;
+                        oldConfig = it->second;
 
                     configStore.insert_or_assign(uri, config);
                     sendLogMessage(lsp::MessageType::Info, "loaded configuration for " + uri.toString());
                     if (configChangedCallback)
-                        configChangedCallback(uri, config, oldConfig);
+                        configChangedCallback(uri, config, oldConfig ? &*oldConfig : nullptr);
                     ++workspaceIt;
                     ++configIt;
                 }

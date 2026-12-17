@@ -189,6 +189,16 @@ lsp::DefinitionResult WorkspaceFolder::gotoDefinition(const lsp::DefinitionParam
             lsp::Range{referenceTextDocument->convertPosition(location->begin), referenceTextDocument->convertPosition(location->end)}});
     }
 
+    if (result.empty())
+    {
+        if (auto str = node->as<Luau::AstExprConstantString>())
+        {
+            auto assetDefs = brickadiaContent.gotoDefinitionAssetId(
+                *this, *sourceModule, module, getModule(moduleName, /* forAutocomplete: */ false), str, params.textDocument.uri);
+            result.insert(result.end(), assetDefs.begin(), assetDefs.end());
+        }
+    }
+
     // Fallback: if no results found so far, we can try checking if this is within a require statement
     if (result.empty())
     {

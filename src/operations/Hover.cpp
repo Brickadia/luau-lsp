@@ -661,6 +661,9 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
     }
     else if (auto string = node->as<Luau::AstExprConstantString>())
     {
+        if (auto assetHover = brickadiaContent.hoverAssetId(*this, *sourceModule, module, string, params.textDocument.uri))
+            return assetHover;
+
         if (config.hover.includeStringLength)
         {
             auto byteLen = string->value.size;
@@ -686,7 +689,7 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
 
     std::string documentation = documentationLocationIsField ? printLocationDocumentation() : std::string{};
     if (documentation.empty() && documentationSymbol)
-        documentation = printDocumentation(client->documentation, *documentationSymbol).value_or("");
+        documentation = printDocumentationForSymbol(*documentationSymbol).value_or("");
     if (documentation.empty())
         documentation = getDocumentationForType(*type).value_or("");
     if (documentation.empty())

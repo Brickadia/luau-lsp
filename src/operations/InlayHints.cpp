@@ -10,7 +10,7 @@
 #include "LSP/LuauExt.hpp"
 
 static std::vector<lsp::InlayHintLabelPart> toInlayHintLabelParts(
-    const Luau::ToStringResult& result, const Client* client, WorkspaceFileResolver* fileResolver)
+    const Luau::ToStringResult& result, const WorkspaceFolder* workspace, WorkspaceFileResolver* fileResolver)
 {
     std::vector<lsp::InlayHintLabelPart> parts;
 
@@ -44,7 +44,7 @@ static std::vector<lsp::InlayHintLabelPart> toInlayHintLabelParts(
         part.location = types::getTypeLocation(typeId, fileResolver);
         if (typeId->documentationSymbol)
         {
-            if (auto documentation = printDocumentation(client->documentation, *typeId->documentationSymbol))
+            if (auto documentation = workspace->printDocumentationForSymbol(*typeId->documentationSymbol))
                 part.tooltip = lsp::MarkupContent{lsp::MarkupKind::Markdown, *documentation};
         }
         parts.push_back(part);
@@ -100,17 +100,17 @@ struct InlayHintVisitor : public Luau::AstVisitor
 {
     const Luau::ModulePtr& module;
     const ClientConfiguration& config;
-    const Client* client;
+    const WorkspaceFolder* workspace;
     const TextDocument* textDocument;
     WorkspaceFileResolver* fileResolver;
     std::vector<lsp::InlayHint> hints{};
     Luau::ToStringOptions stringOptions;
 
-    explicit InlayHintVisitor(const Luau::ModulePtr& module, const ClientConfiguration& config, const Client* client,
+    explicit InlayHintVisitor(const Luau::ModulePtr& module, const ClientConfiguration& config, const WorkspaceFolder* workspace,
         const TextDocument* textDocument, WorkspaceFileResolver* fileResolver)
         : module(module)
         , config(config)
-        , client(client)
+        , workspace(workspace)
         , textDocument(textDocument)
         , fileResolver(fileResolver)
 
@@ -123,7 +123,7 @@ struct InlayHintVisitor : public Luau::AstVisitor
     {
         auto result = Luau::toStringDetailed(ty, stringOptions);
         hint.label.push_back(lsp::InlayHintLabelPart{prefix});
-        auto parts = toInlayHintLabelParts(result, client, fileResolver);
+        auto parts = toInlayHintLabelParts(result, workspace, fileResolver);
         hint.label.insert(hint.label.end(), parts.begin(), parts.end());
     }
 
@@ -133,7 +133,7 @@ struct InlayHintVisitor : public Luau::AstVisitor
         if (removeEllipsis)
             result.name = removePrefix(result.name, "...");
         hint.label.push_back(lsp::InlayHintLabelPart{prefix});
-        auto parts = toInlayHintLabelParts(result, client, fileResolver);
+        auto parts = toInlayHintLabelParts(result, workspace, fileResolver);
         hint.label.insert(hint.label.end(), parts.begin(), parts.end());
     }
 
@@ -408,7 +408,7 @@ lsp::InlayHintResult WorkspaceFolder::inlayHint(const lsp::InlayHintParams& para
     if (!sourceModule || !module)
         return {};
 
-    InlayHintVisitor visitor{module, config, client, textDocument, &fileResolver};
+    InlayHintVisitor visitor{module, config, this, textDocument, &fileResolver};
     visitor.visit(sourceModule->root);
 
     return visitor.hints;

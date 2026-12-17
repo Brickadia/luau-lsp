@@ -12,6 +12,7 @@
 #include "LSP/Client.hpp"
 #include "LSP/WorkspaceFileResolver.hpp"
 #include "Luau/Common.h"
+#include "LSP/BrickadiaContent.hpp"
 
 LUAU_FASTFLAG(LuauSolverV2)
 
@@ -36,9 +37,16 @@ public:
     std::string name;
     lsp::DocumentUri rootUri;
     WorkspaceFileResolver fileResolver;
+    // Outlives frontend so modules referencing runtime overlay types never dangle on teardown.
+    std::unique_ptr<Luau::TypeArena> runtimeOverlayTypes;
     Luau::Frontend frontend;
     Luau::TypeCheckLimits limits;
     std::optional<nlohmann::json> definitionsFileMetadata;
+    BrickadiaContentIndex brickadiaContent;
+    Luau::DocumentationDatabase documentation{};
+    std::unordered_map<std::string, std::string> resolvedDefinitionsFiles{};
+    std::unordered_map<std::string, std::string> resolvedContentDefinitionsFiles{};
+    std::vector<std::string> resolvedDocumentationFiles{};
 
     /// Whether this workspace folder has received configuration data.
     /// We postpone all initial messages until configuration data is received from the client.
@@ -102,12 +110,21 @@ public:
     bool isIgnoredFile(const Uri& uri, const std::optional<ClientConfiguration>& givenConfig = std::nullopt) const;
     /// Whether the file has been marked as ignored for auto-importing
     bool isIgnoredFileForAutoImports(const Uri& path, const std::optional<ClientConfiguration>& givenConfig = std::nullopt) const;
-    /// Whether the file has been specified in the configuration as a definitions file
+    /// Whether the file has been specified in the configuration or auto-discovered as a definitions file
     bool isDefinitionFile(const Uri& path, const std::optional<ClientConfiguration>& givenConfig = std::nullopt) const;
+    /// Whether the file is a resolved documentation database file for this workspace
+    bool isDocumentationFile(const Uri& path) const;
+    /// Whether a loaded definition file's contents on disk differ from the version currently loaded
+    bool hasDefinitionFileChangedOnDisk(const Uri& uri) const;
+    /// Re-resolve and reload documentation files for this workspace
+    void reloadDocumentation(const ClientConfiguration& configuration);
+    /// External (parent-directory or custom-named) files that need RelativePattern watchers
+    std::vector<std::pair<Uri, std::string>> getExternalWatchTargets() const;
     /// Whether the file is a currently loaded plugin
     bool isPluginFile(const Uri& uri) const;
     /// Reload all plugins from disk and invalidate cached transformations
     void reloadPlugins();
+    void refreshRuntimeContentOverlay();
 
     lsp::DocumentDiagnosticReport documentDiagnostics(
         const lsp::DocumentDiagnosticParams& params, const LSPCancellationToken& cancellationToken, bool allowUnmanagedFiles = false);
@@ -133,6 +150,15 @@ public:
 
 private:
     void registerTypes(const std::vector<std::string>& disabledGlobals);
+    void loadDocumentation();
+    /// Loads definition files into their own environment; hiddenGlobals are builtins the environment does not have.
+    void registerEnvironment(const char* name, const std::unordered_map<std::string, std::string>& files, const std::vector<std::string>& hiddenGlobals);
+    void reportDefinitionsFile(const Uri& uri, const std::string& resolvedFilePath, const Luau::LoadDefinitionFileResult& result);
+
+    bool hasBrickadiaRuntimeDefs = false;
+    std::unordered_set<std::string> runtimeReservedTypeNames;
+    std::string lastRuntimeOverlaySource;
+    Luau::ScopePtr runtimeOverlayScope;
     void endAutocompletion(const lsp::CompletionParams& params);
     void suggestImports(const Luau::ModuleName& moduleName, const Luau::Position& position, const ClientConfiguration& config,
         const TextDocument& textDocument, std::vector<lsp::CompletionItem>& result, bool completingTypeReferencePrefix = true);
@@ -141,6 +167,9 @@ private:
     std::vector<Uri> findFilesForWorkspaceDiagnostics(const std::string& rootPath, const ClientConfiguration& config);
 
 public:
+    std::optional<std::string> printDocumentationForSymbol(const Luau::DocumentationSymbol& symbol, bool includeParamsAndReturns = true) const;
+    std::optional<std::string> printParameterDocumentationForSymbol(
+        const Luau::DocumentationSymbol& symbol, size_t paramIndex, bool hasSelfArgName = false) const;
     std::vector<std::string> getComments(const Luau::ModuleName& moduleName, const Luau::Location& node);
     std::optional<std::string> getDocumentationForType(const Luau::TypeId ty);
     std::optional<std::string> getDocumentationForTypeReference(const Luau::ModuleName& moduleName, const Luau::ScopePtr& scope,
