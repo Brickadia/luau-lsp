@@ -6,9 +6,9 @@ import {
   TextDocumentIdentifier,
 } from "vscode-languageclient/node";
 
-export const BYTECODE_SCHEME = "luau-bytecode";
-export const COMPILER_REMARKS_SCHEME = "luau-remarks";
-export const CODEGEN_SCHEME = "luau-codegen";
+export const BYTECODE_SCHEME = "brickadia-luau-bytecode";
+export const COMPILER_REMARKS_SCHEME = "brickadia-luau-remarks";
+export const CODEGEN_SCHEME = "brickadia-luau-codegen";
 
 enum OptimizationLevel {
   None = 0,
@@ -219,7 +219,7 @@ const getBytecodeInfo = (
         if (isLuauEditor(textEditor)) {
           optimizationLevel = await getOptimizationLevel();
 
-          if (command === "luau-lsp.computeCodeGen") {
+          if (command === "brickadia-luau.computeCodeGen") {
             codeGenTarget = await getCodeGenTarget();
           }
 
@@ -242,7 +242,7 @@ export const registerComputeBytecode = (
   return getBytecodeInfo(
     context,
     client,
-    "luau-lsp.computeBytecode",
+    "brickadia-luau.computeBytecode",
     BYTECODE_SCHEME,
     "bytecode",
     BytecodeRequest,
@@ -256,7 +256,7 @@ export const registerComputeCompilerRemarks = (
   return getBytecodeInfo(
     context,
     client,
-    "luau-lsp.computeCompilerRemarks",
+    "brickadia-luau.computeCompilerRemarks",
     COMPILER_REMARKS_SCHEME,
     "compiler-remarks",
     ComputeCompilerRemarksRequest,
@@ -270,7 +270,7 @@ export const registerComputeCodeGen = (
   return getBytecodeInfo(
     context,
     client,
-    "luau-lsp.computeCodeGen",
+    "brickadia-luau.computeCodeGen",
     CODEGEN_SCHEME,
     "codeGen",
     ComputeCodeGenRequest,

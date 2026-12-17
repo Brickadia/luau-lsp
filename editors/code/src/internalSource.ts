@@ -5,7 +5,7 @@ import {
   TextDocumentIdentifier,
 } from "vscode-languageclient/node";
 
-export const INTERNAL_SOURCE_SCHEME = "luau-internal-source";
+export const INTERNAL_SOURCE_SCHEME = "brickadia-luau-internal-source";
 
 export type InternalSourceParams = {
   textDocument: TextDocumentIdentifier;
@@ -99,7 +99,7 @@ export const registerViewInternalSource = (
       tdcp,
     ),
     vscode.commands.registerTextEditorCommand(
-      "luau-lsp.debug.viewInternalSource",
+      "brickadia-luau.debug.viewInternalSource",
       async (textEditor: vscode.TextEditor) => {
         if (isLuauEditor(textEditor)) {
           const doc = await vscode.workspace.openTextDocument(tdcp.uri);

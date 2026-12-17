@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: win32-x64
+            os: windows-latest
+            cmake_args: -DLSP_STATIC_CRT=ON
+            binary: build/Release/luau-lsp.exe
+            test_binary: build/Release/Luau.LanguageServer.Test.exe
+          - target: linux-x64
+            os: ubuntu-22.04
+            cmake_args: -DCMAKE_BUILD_TYPE=Release -DLSP_WERROR=OFF
+            binary: build/luau-lsp
+            test_binary: build/Luau.LanguageServer.Test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $tagVersion = $env:TAG_NAME.TrimStart('v')
+          $pkgVersion = (Get-Content editors/code/package.json -Raw | ConvertFrom-Json).version
+          if ($tagVersion -ne $pkgVersion) {
+            throw "Tag version ($tagVersion) does not match editors/code/package.json version ($pkgVersion)"
+          }
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -B build ${{ matrix.cmake_args }}
+
+      - name: Build CLI and tests
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target Luau.LanguageServer.CLI Luau.LanguageServer.Test --parallel 4
+
+      - name: Run Brickadia tests
+        shell: pwsh
+        run: |
+          & "${{ matrix.test_binary }}" --test-suite=BrickadiaContent
+
+      - name: Pack VSIX
+        shell: pwsh
+        run: |
+          pwsh editors/code/scripts/build.ps1 -Server "${{ matrix.binary }}" -TargetPlatform "${{ matrix.target }}" -Package
+
+      - name: Stage release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release-artifacts | Out-Null
+          Copy-Item "editors/code/brickadia-luau-*-${{ matrix.target }}.vsix" release-artifacts/
+          Compress-Archive -Path "${{ matrix.binary }}" -DestinationPath "release-artifacts/luau-lsp-${{ matrix.target }}.zip"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: release-artifacts/*
+
+  github-release:
+    name: Create GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG_NAME" \
+            --generate-notes
+
+  publish-marketplace:
+    name: Publish to VS Code Marketplace
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish VSIX packages via Trusted Publishing (OIDC)
+        run: |
+          for vsix in artifacts/*.vsix; do
+            echo "Publishing $vsix"
+            npx --yes @vscode/vsce@4.1.1 publish --oidc --packagePath "$vsix"
+          done
