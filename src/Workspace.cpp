@@ -693,7 +693,7 @@ Luau::LoadDefinitionFileResult WorkspaceFolder::loadDefinitionFile(
         TextDocument textDocument(Uri(), "luau", 0, source);
         auto [it, _] = definitionsFileState.insert_or_assign(
             packageName, DefinitionsFileState{std::move(textDocument), result.sourceModule, std::move(result.module)});
-        brickadiaContent.indexDefinitionsFile(packageName, it->second.sourceModule);
+        brickadiaContent.indexDefinitionsFile(packageName, it->second.sourceModule, source);
     }
 
     return result;
@@ -871,7 +871,7 @@ void WorkspaceFolder::registerEnvironment(
                 {
                     auto [it, _] = definitionsFileState.insert_or_assign(packageName,
                         DefinitionsFileState{TextDocument(uri, "luau", 0, *definitionsContents), std::move(result.sourceModule), std::move(result.module)});
-                    brickadiaContent.indexDefinitionsFile(packageName, it->second.sourceModule);
+                    brickadiaContent.indexDefinitionsFile(packageName, it->second.sourceModule, *definitionsContents);
                 }
 
                 reportDefinitionsFile(uri, resolvedFilePath, result);

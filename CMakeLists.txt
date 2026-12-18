@@ -52,7 +52,10 @@ target_sources(Luau.LanguageServer PRIVATE
         src/Uri.cpp
         src/WorkspaceFileResolver.cpp
         src/Workspace.cpp
+        src/BrickadiaAssetIds.cpp
         src/BrickadiaContent.cpp
+        src/BrickadiaPackages.cpp
+        src/BrickadiaRuntimeOverlay.cpp
         src/BrzArchive.cpp
         src/TextDocument.cpp
         src/Client.cpp

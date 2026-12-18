@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -55,7 +56,7 @@ class BrickadiaContentIndex
 public:
     void setWorkspaceRoot(const Uri& rootUri);
     void addDefinitionsFilePath(const std::string& resolvedPath);
-    void indexDefinitionsFile(const Luau::ModuleName& moduleName, const Luau::SourceModule& sourceModule);
+    void indexDefinitionsFile(const Luau::ModuleName& moduleName, const Luau::SourceModule& sourceModule, std::string_view source = {});
 
     bool updateDocument(const Uri& uri, const std::string& source);
     bool closeDocument(const Uri& uri);
@@ -169,6 +170,17 @@ public:
         std::vector<ExtractedFieldSpec> fields;
     };
 
+    struct RuntimeHookMeta
+    {
+        std::string name;
+        std::string eventType;
+        std::string guardType;
+        std::string interceptType;
+        std::string filterType;
+        bool isOperation = false;
+        std::string doc;
+    };
+
 private:
 
     struct PackageManifest
@@ -223,8 +235,27 @@ private:
     Uri workspaceRoot;
     std::vector<std::string> configuredDefinitionsPaths;
 
+    struct ExternTypeMeta
+    {
+        std::string superName;
+        std::string phantomField;
+        std::string phantomTargetType;
+        std::vector<RuntimeHookMeta> hooks;
+    };
+
+    struct TypeAliasMeta
+    {
+        bool hasGenericParam = false;
+        bool defaultIsTable = false;
+        size_t tablePropCount = 0;
+    };
+
     std::unordered_map<std::string, std::string> defTypeToContentKind;
     std::unordered_map<std::string, std::string> contentKindToDefType;
+    std::map<std::string, std::string> runtimeContentRegistries;
+    std::unordered_map<std::string, ExternTypeMeta> externTypeMetas;
+    std::unordered_map<std::string, TypeAliasMeta> typeAliasMetas;
+    std::vector<RuntimeHookMeta> componentGlobalHooks;
     std::unordered_map<std::string, AssetIdTarget> typeAliasTargets;
     std::unordered_map<PropertyKey, AssetIdTarget, PropertyKeyHash> propertyTargets;
     std::unordered_map<GlobalParamKey, AssetIdTarget, GlobalParamKeyHash> globalFunctionParamTargets;
@@ -248,9 +279,20 @@ private:
     std::optional<Luau::TypeId> resolveExpectedTableType(const WorkspaceFolder& workspace, const Luau::AstExprTable* table,
         const std::vector<Luau::AstNode*>& ancestry, size_t tableIndex, const Luau::ModulePtr& module, const Luau::ModulePtr& fallbackModule) const;
 
+    bool isOverlayRelevantDefinition(const ExtractedDefinition& def) const;
+    bool overlayDefinitionsEqual(const std::vector<ExtractedDefinition>& a, const std::vector<ExtractedDefinition>& b) const;
+    bool externTypeInheritsFrom(std::string_view typeName, std::string_view ancestor) const;
+    std::string resolveRuntimeOverlayKind(std::string_view kind) const;
+    bool registryUsesRecordFields(std::string_view returnType) const;
+    std::vector<RuntimeHookMeta> collectRegistryHooks(std::string_view returnType) const;
+    std::string mapSchemaFieldToLuauType(const std::string& type, const std::string& refType,
+        const std::unordered_map<std::string, std::string>& structTypeNames, const std::unordered_set<std::string>& reservedTypeNames,
+        bool nonNullObjectRefs = false) const;
+
     std::vector<std::filesystem::path> collectConfiguredSearchDirs() const;
     void expandPackageDependencies(std::vector<std::filesystem::path>& packages, std::unordered_set<std::string>& seenPackages,
         const std::vector<std::filesystem::path>& configuredSearchDirs);
+    std::vector<std::filesystem::path> collectWorkspacePackages(std::vector<std::string>& outOpenKeys);
     void refreshExternalIndices(const Uri& documentUri);
     void loadJsonIndexFile(const std::filesystem::path& jsonPath);
     void loadAssetRedirectsIni(const std::filesystem::path& startDir);

@@ -1090,9 +1090,19 @@ declare extern type DamageType extends Asset with end
 declare extern type AmbienceType extends Asset with end
 declare extern type ItemType extends Asset with
 	read __item: Item
+	--- A character wielded an item.
+	read Wielded: Notification<ItemWieldedEvent>
+	--- A character put away an item.
+	read Unwielded: Notification<ItemUnwieldedEvent>
 end
 declare extern type WeaponType extends ItemType with
 	read __item: Weapon
+	--- A weapon fired a shot or started a melee swing on the server.
+	read Fired: Notification<WeaponFiredEvent>
+	--- A weapon hit is about to apply damage on the server.
+	read Hit: FilteredOperation<WeaponHitGuard, WeaponHitIntercept, WeaponHitEvent, WeaponHitFilter>
+	--- A weapon entered a state containing a TriggerEvent behavior.
+	read Triggered: FilteredNotification<WeaponTriggeredEvent, WeaponTriggeredFilter>
 end
 declare extern type ProjectileType extends Asset with
 	read __projectile: Projectile
@@ -1189,6 +1199,33 @@ export type ComponentInteractEvent<T = Component> = { read componentType: Compon
 export type ComponentInteractReleaseEvent<T = Component> = { read componentType: ComponentType, read component: T, read character: Character? }
 export type ComponentTouchEvent<T = Component> = { read componentType: ComponentType, read component: T, read character: Character? }
 export type ComponentTouchEndEvent<T = Component> = { read componentType: ComponentType, read component: T, read character: Character? }
+export type ComponentAttachedFilter = { componentType: (string | ComponentType)? }
+export type ComponentDetachedFilter = { componentType: (string | ComponentType)? }
+export type ComponentExecuteFilter = { componentType: (string | ComponentType)? }
+export type ComponentInteractFilter = { componentType: (string | ComponentType)? }
+export type ComponentInteractReleaseFilter = { componentType: (string | ComponentType)? }
+export type ComponentTouchFilter = { componentType: (string | ComponentType)? }
+export type ComponentTouchEndFilter = { componentType: (string | ComponentType)? }
+declare ComponentType: {
+	--- Raised after a script component attaches to a brick (also replayed for existing components on script load/reload).
+	read Attached: FilteredNotification<ComponentAttachedEvent, ComponentAttachedFilter>,
+	--- Raised after a field on a script component changes.
+	read Changed: FilteredNotification<ComponentChangedEvent, ComponentChangedFilter>,
+	--- Raised when a brick carrying a damage-enabled script component takes damage.
+	read Damage: FilteredNotification<ComponentDamageEvent, ComponentDamageFilter>,
+	--- Raised after a script component detaches from a brick.
+	read Detached: FilteredNotification<ComponentDetachedEvent, ComponentDetachedFilter>,
+	--- Raised synchronously during wire execution before a script component's outputs propagate.
+	read Execute: FilteredOperation<ComponentExecuteGuard, ComponentExecuteIntercept, ComponentExecuteEvent, ComponentExecuteFilter>,
+	--- Raised when a character begins interacting with a brick carrying an interactable script component.
+	read Interact: FilteredNotification<ComponentInteractEvent, ComponentInteractFilter>,
+	--- Raised when a character releases interaction on a brick carrying an interactable script component.
+	read InteractRelease: FilteredNotification<ComponentInteractReleaseEvent, ComponentInteractReleaseFilter>,
+	--- Raised when a character begins touching a brick carrying a touch-enabled script component.
+	read Touch: FilteredNotification<ComponentTouchEvent, ComponentTouchFilter>,
+	--- Raised when a character stops touching a brick carrying a touch-enabled script component.
+	read TouchEnd: FilteredNotification<ComponentTouchEndEvent, ComponentTouchEndFilter>,
+}
 declare Content: {
 	read Ambience: { Get: (id: string) -> AmbienceType?, All: () -> {AmbienceType} },
 	read BrickAsset: { Get: (id: string) -> BrickAsset?, All: () -> {BrickAsset} },
@@ -1586,6 +1623,186 @@ TEST_CASE("brickadia_prefab_content_define_and_get")
             foundUnknown = true;
     }
     CHECK(foundUnknown);
+}
+
+TEST_CASE("runtime_overlay_chat_command_bot_ai_and_unknown_registries")
+{
+    std::string extendedDefs = std::string(kSharedRuntimeDefs);
+    const std::string extraTypes = R"(
+declare extern type Player extends Object with
+	read displayName: string
+end
+declare extern type BotAI extends Object with
+	read character: Character?
+end
+declare extern type ChatCommand extends Object with end
+declare extern type Gadget extends Object with
+	read power: number
+end
+export type GadgetTriggeredEvent<T = Gadget> = { read gadget: T, read actor: Player? }
+declare extern type GadgetType extends Asset with
+	read __gadget: Gadget
+	--- A custom gadget was triggered.
+	read Triggered: Notification<GadgetTriggeredEvent>
+end
+declare extern type FutureAsset extends Asset with end
+export type BotAIAttachedEvent<T = BotAI> = { read ai: T, read aiType: BotAIType, read character: Character }
+export type BotAIDetachedEvent<T = BotAI> = { read ai: T, read aiType: BotAIType, read character: Character }
+export type BotAIInteractedEvent<T = BotAI> = { read ai: T, read aiType: BotAIType, read character: Character }
+export type BotAIMoveFinishedEvent<T = BotAI> = { read ai: T, read aiType: BotAIType, read character: Character }
+export type BotAIThinkEvent<T = BotAI> = { read ai: T, read aiType: BotAIType, read character: Character }
+export type BotAIThinkIntercept<T = BotAI> = { read ai: T, read aiType: BotAIType, read character: Character, read Cancel: (self: BotAIThinkIntercept<T>) -> () }
+export type BotAIThinkGuard<T = BotAI> = { read ai: T, read aiType: BotAIType, read character: Character, read Cancel: (self: BotAIThinkGuard<T>) -> () }
+declare extern type BotAIType extends Asset with
+	read __botai: BotAI
+	read Attached: Notification<BotAIAttachedEvent>
+	read Detached: Notification<BotAIDetachedEvent>
+	read Interacted: Notification<BotAIInteractedEvent>
+	read MoveFinished: Notification<BotAIMoveFinishedEvent>
+	read Think: Operation<BotAIThinkGuard, BotAIThinkIntercept, BotAIThinkEvent>
+end
+export type ChatCommandCalledEvent<T = { read [string]: any }> = {
+	read command: ChatCommandType,
+	read player: Player?,
+	read name: string,
+	read rawArgs: string,
+	read args: T,
+}
+export type ChatCommandCalledFilter = {
+	command: (string | ChatCommandType)?,
+	name: string?,
+}
+declare extern type ChatCommandType extends Asset with
+	read __chatcommand: ChatCommand
+	read Called: FilteredNotification<ChatCommandCalledEvent, ChatCommandCalledFilter>
+end
+)";
+    const std::string contentMarker = "declare Content: {\n";
+    const size_t contentPos = extendedDefs.find(contentMarker);
+    REQUIRE(contentPos != std::string::npos);
+    extendedDefs.insert(contentPos, extraTypes);
+    const size_t insertRegistryPos = extendedDefs.find(contentMarker) + contentMarker.size();
+    extendedDefs.insert(insertRegistryPos,
+        "\tread BotAI: { Get: (id: string) -> BotAIType?, All: () -> {BotAIType} },\n"
+        "\tread ChatCommand: { Get: (id: string) -> ChatCommandType?, All: () -> {ChatCommandType} },\n"
+        "\tread FutureThing: { Get: (id: string) -> FutureAsset?, All: () -> {FutureAsset} },\n"
+        "\tread Gadget: { Get: (id: string) -> GadgetType?, All: () -> {GadgetType} },\n");
+
+    BrickadiaContentFixture f("mymod", ".types", extendedDefs);
+    f.tempDir.write_child("mymod/Meta/Bundle.json", R"({"type":"Mod","modId":"mymod","dependencies":[]})");
+
+    f.openDoc("mymod/define/define.luau", R"(
+        Content.Struct.Define("mymod:opts", {
+            fields = {
+                { name = "radius", type = "number", default = 10 },
+            },
+        })
+        Content.Component.Define("mymod:marker", {
+            fields = {
+                { name = "active", type = "boolean" },
+            },
+        })
+        Content.ChatCommand.Define("mymod:admin_base", {
+            abstract = true,
+            fields = {
+                { name = "target", type = "Player" },
+            },
+        })
+        Content.ChatCommand.Derive("mymod:admin_base", "mymod:clear_near", {
+            name = "clearnear",
+            fields = {
+                { name = "opts", type = "mymod:opts" },
+                { name = "limit", type = "integer", default = 5 },
+            },
+        })
+        Content.ChatCommand.Define("mymod:ping", {
+            name = "ping",
+        })
+        Content.ChatCommand.Define("mymod:cmd_a", { name = "a", fields = { { name = "x", type = "integer" } } })
+        Content.ChatCommand.Define("mymod:cmd_b", { name = "b", fields = { { name = "x", type = "integer" } } })
+        Content.ChatCommand.Define("mymod:cmd_c", { name = "c", fields = { { name = "x", type = "integer" } } })
+        Content.ChatCommand.Define("mymod:cmd_d", { name = "d", fields = { { name = "x", type = "integer" } } })
+        Content.ChatCommand.Define("mymod:cmd_e", { name = "e", fields = { { name = "x", type = "integer" } } })
+        Content.ChatCommand.Define("mymod:cmd_f", { name = "f", fields = { { name = "x", type = "integer" } } })
+        Content.ChatCommand.Define("mymod:cmd_g", { name = "g", fields = { { name = "x", type = "integer" } } })
+        Content.BotAI.Define("mymod:guard_bot", {
+            fields = {
+                { name = "aggroRange", type = "number", default = 500 },
+            },
+        })
+        Content.BotAI.Define("mymod:simple_bot", {})
+        Content.Gadget.Define("mymod:laser", {
+            fields = {
+                { name = "wattage", type = "number", default = 42 },
+            },
+        })
+    )");
+
+    auto goodDiags = f.diagnostics("mymod/server/server.luau", R"(
+        --!strict
+        local AdminBase = assert(Content.ChatCommand.Get("mymod:admin_base"))
+        local ClearNear = assert(Content.ChatCommand.Get("mymod:clear_near"))
+        local Ping = assert(Content.ChatCommand.Get("mymod:ping"))
+        local GuardBot = assert(Content.BotAI.Get("mymod:guard_bot"))
+        local SimpleBot = assert(Content.BotAI.Get("mymod:simple_bot"))
+        local Laser = assert(Content.Gadget.Get("mymod:laser"))
+        local Future = Content.FutureThing.Get("mymod:future")
+        local AllFuture: {FutureAsset} = Content.FutureThing.All()
+
+        AdminBase.Called:Observe(function(ev)
+            local who: Player = ev.args.target
+            local _ = who.displayName
+        end)
+
+        ClearNear.Called:Observe(function(ev)
+            local target: Player = ev.args.target
+            local radius: number = ev.args.opts.radius
+            local limit: integer = ev.args.limit
+            local _ = target.displayName; local _ = radius; local _ = limit
+        end)
+
+        Ping.Called:Observe(function(ev)
+            local _ = ev.name
+        end)
+
+        GuardBot.Think:Intercept(function(ev)
+            local r: number = ev.ai.aggroRange
+            ev.ai.aggroRange = r + 10
+        end)
+
+        SimpleBot.Attached:Observe(function(ev)
+            local _ = ev.ai.character
+        end)
+
+        Laser.Triggered:Observe(function(ev)
+            local w: number = ev.gadget.wattage
+            ev.gadget.wattage = w + 1
+        end)
+
+        local _ = Future; local _ = AllFuture
+    )");
+    for (const auto& d : goodDiags)
+        MESSAGE("chatBotGoodDiag: ", d.message);
+    CHECK(goodDiags.empty());
+
+    // ChatCommand args are read-only and reject unknown fields or wrong types.
+    auto badDiags = f.diagnostics("mymod/server/bad_chat_bot.luau", R"(
+        --!strict
+        local ClearNear = assert(Content.ChatCommand.Get("mymod:clear_near"))
+        ClearNear.Called:Observe(function(ev)
+            ev.args.limit = 1i
+            local _ = ev.args.nonexistent
+        end)
+        local GuardBot = assert(Content.BotAI.Get("mymod:guard_bot"))
+        GuardBot.Think:Observe(function(ev)
+            ev.ai.aggroRange = "nope"
+        end)
+        local Laser = assert(Content.Gadget.Get("mymod:laser"))
+        Laser.Triggered:Observe(function(ev)
+            ev.gadget.wattage = "nope"
+        end)
+    )");
+    CHECK(badDiags.size() >= 4);
 }
 
 TEST_SUITE_END();
