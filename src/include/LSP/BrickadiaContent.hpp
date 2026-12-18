@@ -42,19 +42,13 @@ struct AssetIdSite
 {
     AssetIdTarget target;
     bool isDefinitionSite = false;
-    std::optional<std::string> fieldName;
-};
-
-struct AssetIdResolution
-{
-    bool known = false;
-    std::string sourceDescription;
 };
 
 class BrickadiaContentIndex
 {
 public:
     void setWorkspaceRoot(const Uri& rootUri);
+    void setWorkspaceTrusted(bool trusted);
     void addDefinitionsFilePath(const std::string& resolvedPath);
     void indexDefinitionsFile(const Luau::ModuleName& moduleName, const Luau::SourceModule& sourceModule, std::string_view source = {});
 
@@ -63,6 +57,7 @@ public:
     bool onDidChangeWatchedFile(const lsp::FileEvent& change);
 
     bool hasDefinitions() const;
+    static std::string normalizePathKey(const std::filesystem::path& path);
 
     std::string buildRuntimeOverlayDefinitions(const std::unordered_set<std::string>& reservedTypeNames = {});
 
@@ -190,6 +185,12 @@ private:
         std::filesystem::file_time_type mtime{};
     };
 
+    struct ManifestCacheEntry
+    {
+        std::filesystem::file_time_type mtime{};
+        std::optional<PackageManifest> manifest;
+    };
+
     struct PackageDiskCache
     {
         bool scanned = false;
@@ -233,6 +234,7 @@ private:
     };
 
     Uri workspaceRoot;
+    bool workspaceTrusted = true;
     std::vector<std::string> configuredDefinitionsPaths;
 
     struct ExternTypeMeta
@@ -246,6 +248,7 @@ private:
     struct TypeAliasMeta
     {
         bool hasGenericParam = false;
+        bool hasRequiredGenericParam = false;
         bool defaultIsTable = false;
         size_t tablePropCount = 0;
     };
@@ -264,20 +267,22 @@ private:
     std::unordered_map<std::string, std::string> filePathsByKey;
     std::unordered_map<std::string, std::vector<ExtractedDefinition>> inMemoryFileDefinitions;
     std::unordered_map<std::string, PackageDiskCache> packageDiskCaches;
-    std::unordered_map<std::string, PackageManifest> manifestCache;
+    std::unordered_map<std::string, ManifestCacheEntry> manifestCache;
     std::unordered_map<std::string, JsonIndexFile> jsonIndexCache;
     AssetRedirectsIniCache assetRedirectsIniCache;
 
+    using PropertyTargetCache = std::unordered_map<PropertyKey, std::optional<AssetIdTarget>, PropertyKeyHash>;
+
     std::optional<AssetIdTarget> extractAssetIdTarget(Luau::AstType* astType, bool allowArray) const;
-    std::optional<AssetIdTarget> lookupPropertyTarget(
-        const WorkspaceFolder& workspace, const Luau::ModuleName& moduleName, const Luau::Location& location) const;
+    std::optional<AssetIdTarget> lookupPropertyTarget(const WorkspaceFolder& workspace, const Luau::ModuleName& moduleName,
+        const Luau::Location& location, PropertyTargetCache* cache = nullptr) const;
 
     std::optional<AssetIdSite> resolveAssetIdSite(const WorkspaceFolder& workspace, const std::vector<Luau::AstNode*>& ancestry,
         const Luau::AstNode* targetNode, const Luau::SourceModule& sourceModule, const Luau::ModulePtr& module,
-        const Luau::ModulePtr& fallbackModule, const Uri& documentUri) const;
+        const Luau::ModulePtr& fallbackModule, const Uri& documentUri, PropertyTargetCache* propCache = nullptr) const;
 
-    std::optional<Luau::TypeId> resolveExpectedTableType(const WorkspaceFolder& workspace, const Luau::AstExprTable* table,
-        const std::vector<Luau::AstNode*>& ancestry, size_t tableIndex, const Luau::ModulePtr& module, const Luau::ModulePtr& fallbackModule) const;
+    std::optional<Luau::TypeId> resolveExpectedTableType(const Luau::AstExprTable* table, const std::vector<Luau::AstNode*>& ancestry,
+        size_t tableIndex, const Luau::ModulePtr& module, const Luau::ModulePtr& fallbackModule) const;
 
     bool isOverlayRelevantDefinition(const ExtractedDefinition& def) const;
     bool overlayDefinitionsEqual(const std::vector<ExtractedDefinition>& a, const std::vector<ExtractedDefinition>& b) const;
@@ -303,7 +308,6 @@ private:
     VisibleIdSet collectVisibleIds(const AssetIdTarget& target, const Uri& documentUri);
 
     static std::vector<ExtractedDefinition> extractDefinitionsFromSource(const std::string& source);
-    static std::string normalizePathKey(const std::filesystem::path& path);
 };
 
 struct BrickadiaResolvedTypes
@@ -323,4 +327,5 @@ BrickadiaResolvedTypes resolveWorkspaceTypeFiles(
     const std::unordered_map<std::string, std::string>& cliDefinitions,
     const std::unordered_map<std::string, std::string>& cliContentDefinitions,
     const std::vector<std::string>& cliDocumentationFiles,
-    const ClientTypesConfiguration& configTypes);
+    const ClientTypesConfiguration& configTypes,
+    bool workspaceTrusted = true);

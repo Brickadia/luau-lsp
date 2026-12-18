@@ -3,6 +3,17 @@
 
 #include <algorithm>
 #include <cctype>
+#include <fstream>
+#include <initializer_list>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "LSP/Utils.hpp"
 #include "LuauFileUtils.hpp"
@@ -45,9 +56,9 @@ bool containsCI(std::string_view text, std::string_view needle)
 {
     if (needle.empty())
         return true;
-    const std::string lowerText = toLowerCopy(text);
-    const std::string lowerNeedle = toLowerCopy(needle);
-    return lowerText.find(lowerNeedle) != std::string::npos;
+    auto it = std::search(text.begin(), text.end(), needle.begin(), needle.end(),
+        [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); });
+    return it != text.end();
 }
 
 bool endsWithCI(std::string_view text, std::string_view suffix)
@@ -57,20 +68,209 @@ bool endsWithCI(std::string_view text, std::string_view suffix)
     return startsWithCI(text.substr(text.size() - suffix.size()), suffix);
 }
 
+std::string pathToUtf8(const std::filesystem::path& path)
+{
+#ifdef _WIN32
+    return Luau::FileUtils::toUtf8(path.wstring());
+#else
+    return path.string();
+#endif
+}
+
+std::filesystem::path pathFromUtf8(std::string_view utf8)
+{
+#ifdef _WIN32
+    return std::filesystem::path(Luau::FileUtils::fromUtf8(std::string(utf8)));
+#else
+    return std::filesystem::path(utf8);
+#endif
+}
+
+bool isValidPackageId(std::string_view id)
+{
+    if (id.empty() || id.size() > 64)
+        return false;
+    for (unsigned char c : id)
+    {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+bool isValidLuauFieldIdentifier(std::string_view name)
+{
+    if (name.empty())
+        return false;
+    const char first = name[0];
+    if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'))
+        return false;
+    for (char ch : name)
+    {
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'))
+            return false;
+    }
+    static const std::unordered_set<std::string_view> kKeywords = {
+        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
+        "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+    };
+    return kKeywords.find(name) == kKeywords.end();
+}
+
+bool isUncOrDevicePath(const std::filesystem::path& path)
+{
+    // Inspect native encoding directly so non-CP1252 Unicode characters never throw on Windows.
+    const auto& native = path.native();
+    using CharT = std::filesystem::path::value_type;
+    if (native.find(static_cast<CharT>('\0')) != std::filesystem::path::string_type::npos)
+        return true;
+    auto isSep = [](CharT c) { return c == static_cast<CharT>('\\') || c == static_cast<CharT>('/'); };
+    return native.size() >= 2 && isSep(native[0]) && isSep(native[1]);
+}
+
+static bool isLinkOrJunction(const std::filesystem::path& path, const std::filesystem::file_status& st)
+{
+    if (st.type() == std::filesystem::file_type::symlink)
+        return true;
+#ifdef _WIN32
+    if (st.type() == std::filesystem::file_type::junction)
+        return true;
+    // Only reject actual symlink/mount-point reparse tags so OneDrive/WOF cloud placeholders still work.
+    std::wstring query = path.wstring();
+    while (query.size() > 1 && (query.back() == L'\\' || query.back() == L'/'))
+    {
+        if (query.size() == 3 && ((query[0] >= L'A' && query[0] <= L'Z') || (query[0] >= L'a' && query[0] <= L'z')) && query[1] == L':')
+            break;
+        query.pop_back();
+    }
+    const DWORD attrs = GetFileAttributesW(query.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        return true;
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    {
+        WIN32_FIND_DATAW findData{};
+        HANDLE h = FindFirstFileW(query.c_str(), &findData);
+        if (h == INVALID_HANDLE_VALUE)
+            return true;
+        FindClose(h);
+        if (findData.dwReserved0 == IO_REPARSE_TAG_SYMLINK || findData.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)
+            return true;
+    }
+#endif
+    return false;
+}
+
+bool isRegularNonSymlinkFile(const std::filesystem::path& path)
+{
+    if (path.empty() || isUncOrDevicePath(path))
+        return false;
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(path, ec);
+    if (ec || st.type() != std::filesystem::file_type::regular)
+        return false;
+    return !isLinkOrJunction(path, st);
+}
+
+bool isNonSymlinkDirectory(const std::filesystem::path& path)
+{
+    if (path.empty() || isUncOrDevicePath(path))
+        return false;
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(path, ec);
+    if (ec || st.type() != std::filesystem::file_type::directory)
+        return false;
+    return !isLinkOrJunction(path, st);
+}
+
+bool isSafeLocalPathChain(const std::filesystem::path& path, const std::filesystem::path& trustedPrefix)
+{
+    if (path.empty() || isUncOrDevicePath(path))
+        return false;
+
+    const std::filesystem::path normalized = path.lexically_normal();
+    if (isUncOrDevicePath(normalized))
+        return false;
+
+    const std::string prefixKey = trustedPrefix.empty() ? std::string{} : BrickadiaContentIndex::normalizePathKey(trustedPrefix);
+
+    std::filesystem::path cur;
+    for (const auto& part : normalized)
+    {
+        cur /= part;
+        if (part.empty() || part == "." || part == "/" || part == "\\")
+            continue;
+        const std::string curKey = BrickadiaContentIndex::normalizePathKey(cur);
+        if (!prefixKey.empty() && (curKey == prefixKey || isPathUnderDirectory(prefixKey, curKey)))
+            continue;
+        if (cur == cur.root_path())
+            continue;
+
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(cur, ec);
+        if (ec)
+        {
+            if (st.type() == std::filesystem::file_type::not_found)
+                break;
+            return false;
+        }
+        if (st.type() == std::filesystem::file_type::not_found)
+            break;
+        if (isLinkOrJunction(cur, st))
+            return false;
+    }
+
+    return true;
+}
+
+std::optional<std::string> readFileBounded(const std::filesystem::path& path, size_t maxBytes)
+{
+    if (!isRegularNonSymlinkFile(path))
+        return std::nullopt;
+
+    std::error_code ec;
+    const uintmax_t fileSize = std::filesystem::file_size(path, ec);
+    if (ec || fileSize > maxBytes)
+        return std::nullopt;
+
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        return std::nullopt;
+
+    std::string out;
+    out.reserve(static_cast<size_t>(fileSize));
+    char buf[16384];
+    while (file)
+    {
+        file.read(buf, sizeof(buf));
+        const std::streamsize count = file.gcount();
+        if (count > 0)
+        {
+            if (static_cast<size_t>(count) > maxBytes - out.size())
+                return std::nullopt;
+            out.append(buf, static_cast<size_t>(count));
+        }
+    }
+    if (!file.eof() && file.fail())
+        return std::nullopt;
+    return out;
+}
+
 bool isBrzExtension(const std::filesystem::path& path)
 {
-    return endsWithCI(path.extension().string(), ".brz");
+    return endsWithCI(pathToUtf8(path.extension()), ".brz");
 }
 
 std::optional<std::filesystem::path> findLooseManifestPath(const std::filesystem::path& packageDir)
 {
-    std::error_code ec;
+    if (isUncOrDevicePath(packageDir))
+        return std::nullopt;
     const std::filesystem::path rootManifest = packageDir / "bundle.json";
-    if (std::filesystem::is_regular_file(rootManifest, ec) && !ec)
+    if (isRegularNonSymlinkFile(rootManifest))
         return rootManifest;
-    ec.clear();
-    const std::filesystem::path legacyManifest = packageDir / "Meta" / "Bundle.json";
-    if (std::filesystem::is_regular_file(legacyManifest, ec) && !ec)
+    const std::filesystem::path metaDir = packageDir / "Meta";
+    const std::filesystem::path legacyManifest = metaDir / "Bundle.json";
+    if (isNonSymlinkDirectory(metaDir) && isRegularNonSymlinkFile(legacyManifest))
         return legacyManifest;
     return std::nullopt;
 }
@@ -79,8 +279,7 @@ bool isPackageRootDir(const std::filesystem::path& dir)
 {
     if (findLooseManifestPath(dir))
         return true;
-    std::error_code ec;
-    return std::filesystem::is_directory(dir / "define", ec) && !ec;
+    return isNonSymlinkDirectory(dir / "define");
 }
 
 bool isArchiveDefineLuauPath(std::string_view archiveRelPath)
@@ -107,13 +306,13 @@ std::optional<std::pair<std::string, std::string>> matchContentCall(const Luau::
 
 bool isDefineLuauPath(const std::filesystem::path& path)
 {
-    const auto ext = path.extension();
+    const std::string ext = toLowerCopy(pathToUtf8(path.extension()));
     if (ext != ".luau" && ext != ".lua")
         return false;
 
     for (const auto& segment : path.parent_path())
     {
-        if (segment == "define")
+        if (toLowerCopy(pathToUtf8(segment)) == "define")
             return true;
     }
     return false;
@@ -121,11 +320,11 @@ bool isDefineLuauPath(const std::filesystem::path& path)
 
 bool isPathUnderDirectory(const std::string& normalizedFile, const std::string& normalizedDir)
 {
-    if (normalizedFile.size() <= normalizedDir.size())
+    if (normalizedDir.empty() || normalizedFile.size() <= normalizedDir.size())
         return false;
     if (normalizedFile.compare(0, normalizedDir.size(), normalizedDir) != 0)
         return false;
-    return normalizedFile[normalizedDir.size()] == '/' || (!normalizedDir.empty() && normalizedDir.back() == '/');
+    return normalizedDir.back() == '/' || normalizedFile[normalizedDir.size()] == '/';
 }
 
 std::vector<std::string_view> splitLinesView(std::string_view text)
@@ -149,15 +348,27 @@ std::vector<std::string_view> splitLinesView(std::string_view text)
     return lines;
 }
 
-std::filesystem::path findEnclosingPackageRoot(
-    const std::filesystem::path& startDir, bool fallbackToDefineParent, bool requireManifestOnly)
+std::filesystem::path findEnclosingPackageRoot(const std::filesystem::path& startDir, bool fallbackToDefineParent,
+    bool requireManifestOnly, const std::filesystem::path& stopAtDir)
 {
+    constexpr int kMaxAncestorDepth = 16;
+    const std::string stopKey = stopAtDir.empty() ? std::string{} : BrickadiaContentIndex::normalizePathKey(stopAtDir);
+    const std::string startKey = startDir.empty() ? std::string{} : BrickadiaContentIndex::normalizePathKey(startDir);
+    const bool enforceStop = !stopKey.empty() && (startKey == stopKey || isPathUnderDirectory(startKey, stopKey));
+
+    auto hitStop = [&](const std::filesystem::path& dir)
+    {
+        return enforceStop && BrickadiaContentIndex::normalizePathKey(dir) == stopKey;
+    };
+
     std::filesystem::path dir = startDir;
-    while (!dir.empty())
+    for (int depth = 0; depth < kMaxAncestorDepth && !dir.empty(); ++depth)
     {
         const bool matched = requireManifestOnly ? findLooseManifestPath(dir).has_value() : isPackageRootDir(dir);
         if (matched)
             return dir;
+        if (hitStop(dir))
+            break;
 
         std::filesystem::path parent = dir.parent_path();
         if (parent == dir)
@@ -168,10 +379,18 @@ std::filesystem::path findEnclosingPackageRoot(
     if (fallbackToDefineParent)
     {
         dir = startDir;
-        while (!dir.empty())
+        for (int depth = 0; depth < kMaxAncestorDepth && !dir.empty(); ++depth)
         {
-            if (dir.filename() == "define")
-                return dir.parent_path();
+            if (toLowerCopy(pathToUtf8(dir.filename())) == "define")
+            {
+                std::filesystem::path parent = dir.parent_path();
+                if (!enforceStop || BrickadiaContentIndex::normalizePathKey(parent) == stopKey ||
+                    isPathUnderDirectory(BrickadiaContentIndex::normalizePathKey(parent), stopKey))
+                    return parent;
+                break;
+            }
+            if (hitStop(dir))
+                break;
 
             std::filesystem::path parent = dir.parent_path();
             if (parent == dir)
@@ -213,12 +432,19 @@ size_t BrickadiaContentIndex::GlobalParamKeyHash::operator()(const GlobalParamKe
 
 std::string BrickadiaContentIndex::normalizePathKey(const std::filesystem::path& path)
 {
-    std::string normalized = path.lexically_normal().generic_string();
+    std::string normalized = pathToUtf8(path.lexically_normal());
 #ifdef _WIN32
+    std::replace(normalized.begin(), normalized.end(), '\\', '/');
     normalized = toLowerCopy(normalized);
 #endif
     while (normalized.size() > 1 && normalized.back() == '/')
+    {
+#ifdef _WIN32
+        if (normalized.size() == 3 && std::isalpha(static_cast<unsigned char>(normalized[0])) && normalized[1] == ':')
+            break;
+#endif
         normalized.pop_back();
+    }
     return normalized;
 }
 
@@ -227,36 +453,39 @@ void BrickadiaContentIndex::setWorkspaceRoot(const Uri& rootUri)
     workspaceRoot = rootUri;
 }
 
+void BrickadiaContentIndex::setWorkspaceTrusted(bool trusted)
+{
+    workspaceTrusted = trusted;
+}
+
 void BrickadiaContentIndex::addDefinitionsFilePath(const std::string& resolvedPath)
 {
     if (resolvedPath.empty())
         return;
 
-    std::filesystem::path p(resolvedPath);
+    std::filesystem::path p = pathFromUtf8(resolvedPath);
     if (p.is_relative() && !workspaceRoot.path.empty())
-        p = std::filesystem::path(workspaceRoot.fsPath()) / p;
+        p = pathFromUtf8(workspaceRoot.fsPath()) / p;
 
     const std::string key = normalizePathKey(p);
     for (const auto& existing : configuredDefinitionsPaths)
     {
-        if (normalizePathKey(existing) == key)
+        if (normalizePathKey(pathFromUtf8(existing)) == key)
             return;
     }
 
-    configuredDefinitionsPaths.push_back(p.string());
+    configuredDefinitionsPaths.push_back(pathToUtf8(p));
 }
 
 bool BrickadiaContentIndex::hasDefinitions() const
 {
-    return !defTypeToContentKind.empty() || !propertyTargets.empty() || !globalFunctionParamTargets.empty() || !typeAliasTargets.empty();
+    return !defTypeToContentKind.empty() || !runtimeContentRegistries.empty() || !propertyTargets.empty() ||
+           !globalFunctionParamTargets.empty() || !typeAliasTargets.empty();
 }
 
-std::optional<AssetIdTarget> BrickadiaContentIndex::extractAssetIdTarget(Luau::AstType* astType, bool allowArray) const
+static Luau::AstType* unwrapOptionalAstType(Luau::AstType* astType)
 {
-    if (!astType)
-        return std::nullopt;
-
-    while (true)
+    while (astType)
     {
         if (auto group = astType->as<Luau::AstTypeGroup>())
         {
@@ -270,7 +499,7 @@ std::optional<AssetIdTarget> BrickadiaContentIndex::extractAssetIdTarget(Luau::A
             bool multiple = false;
             for (Luau::AstType* option : unionType->types)
             {
-                if (option->is<Luau::AstTypeOptional>())
+                if (!option || option->is<Luau::AstTypeOptional>())
                     continue;
                 if (auto ref = option->as<Luau::AstTypeReference>(); ref && !ref->prefix && std::string_view(ref->name.value) == "nil")
                     continue;
@@ -292,6 +521,15 @@ std::optional<AssetIdTarget> BrickadiaContentIndex::extractAssetIdTarget(Luau::A
 
         break;
     }
+
+    return astType;
+}
+
+std::optional<AssetIdTarget> BrickadiaContentIndex::extractAssetIdTarget(Luau::AstType* astType, bool allowArray) const
+{
+    astType = unwrapOptionalAstType(astType);
+    if (!astType)
+        return std::nullopt;
 
     if (auto tableType = astType->as<Luau::AstTypeTable>())
     {
@@ -356,6 +594,9 @@ static std::string extractDocCommentAbove(const std::vector<std::string_view>& l
     while (cur > 0)
     {
         std::string_view line = lines[--cur];
+        // Truncate at bare CR so crafted CR-only lines cannot inject declarations into emitted comments.
+        if (const size_t cr = line.find('\r'); cr != std::string_view::npos)
+            line = line.substr(0, cr);
         while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
             line.remove_prefix(1);
         if (line.size() < 3 || line.substr(0, 3) != "---")
@@ -382,6 +623,9 @@ static std::string extractDocCommentAbove(const std::vector<std::string_view>& l
 static std::optional<BrickadiaContentIndex::RuntimeHookMeta> parseHookFromType(
     std::string_view propName, Luau::AstType* propType, std::string doc)
 {
+    if (!isValidLuauFieldIdentifier(propName))
+        return std::nullopt;
+
     auto ref = propType ? propType->as<Luau::AstTypeReference>() : nullptr;
     if (!ref || ref->prefix)
         return std::nullopt;
@@ -391,7 +635,11 @@ static std::optional<BrickadiaContentIndex::RuntimeHookMeta> parseHookFromType(
         if (idx >= ref->parameters.size || !ref->parameters.data[idx].type)
             return {};
         if (auto pRef = ref->parameters.data[idx].type->as<Luau::AstTypeReference>(); pRef && !pRef->prefix)
-            return std::string(pRef->name.value);
+        {
+            const std::string_view name(pRef->name.value);
+            if (isValidLuauFieldIdentifier(name))
+                return std::string(name);
+        }
         return {};
     };
 
@@ -434,6 +682,45 @@ static std::optional<BrickadiaContentIndex::RuntimeHookMeta> parseHookFromType(
     return hook;
 }
 
+static std::string extractRegistryFallbackType(const Luau::AstTypeTable* subTable)
+{
+    auto unwrapSingleReturn = [](Luau::AstType* propType) -> Luau::AstType*
+    {
+        auto func = propType ? propType->as<Luau::AstTypeFunction>() : nullptr;
+        if (!func || !func->returnTypes)
+            return nullptr;
+        auto pack = func->returnTypes->as<Luau::AstTypePackExplicit>();
+        if (!pack || pack->typeList.types.size != 1)
+            return nullptr;
+        return pack->typeList.types.data[0];
+    };
+
+    for (const Luau::AstTableProp& subProp : subTable->props)
+    {
+        if (std::string_view(subProp.name.value) == "All")
+        {
+            Luau::AstType* retTy = unwrapSingleReturn(subProp.type);
+            if (auto arr = retTy ? retTy->as<Luau::AstTypeTable>() : nullptr; arr && arr->indexer && arr->indexer->resultType)
+            {
+                if (auto ref = arr->indexer->resultType->as<Luau::AstTypeReference>(); ref && !ref->prefix)
+                    return std::string(ref->name.value);
+            }
+        }
+    }
+
+    for (const Luau::AstTableProp& subProp : subTable->props)
+    {
+        if (std::string_view(subProp.name.value) == "Get")
+        {
+            Luau::AstType* retTy = unwrapOptionalAstType(unwrapSingleReturn(subProp.type));
+            if (auto ref = retTy ? retTy->as<Luau::AstTypeReference>() : nullptr; ref && !ref->prefix)
+                return std::string(ref->name.value);
+        }
+    }
+
+    return {};
+}
+
 void BrickadiaContentIndex::indexDefinitionsFile(
     const Luau::ModuleName& moduleName, const Luau::SourceModule& sourceModule, std::string_view source)
 {
@@ -442,75 +729,10 @@ void BrickadiaContentIndex::indexDefinitionsFile(
 
     const std::vector<std::string_view> sourceLines = source.empty() ? std::vector<std::string_view>{} : splitLinesView(source);
 
-    struct Pass1Visitor : Luau::AstVisitor
+    // First top-level sweep: Content registries, ComponentType hooks, and extern type metadata.
+    for (Luau::AstStat* stat : sourceModule.root->body)
     {
-        BrickadiaContentIndex& index;
-        const std::vector<std::string_view>& sourceLines;
-
-        Pass1Visitor(BrickadiaContentIndex& idx, const std::vector<std::string_view>& lines)
-            : index(idx)
-            , sourceLines(lines)
-        {
-        }
-
-        static std::string extractRegistryFallbackType(const Luau::AstTypeTable* subTable)
-        {
-            auto unwrapSingleReturn = [](Luau::AstType* propType) -> Luau::AstType*
-            {
-                auto func = propType ? propType->as<Luau::AstTypeFunction>() : nullptr;
-                if (!func || !func->returnTypes)
-                    return nullptr;
-                auto pack = func->returnTypes->as<Luau::AstTypePackExplicit>();
-                if (!pack || pack->typeList.types.size != 1)
-                    return nullptr;
-                return pack->typeList.types.data[0];
-            };
-
-            for (const Luau::AstTableProp& subProp : subTable->props)
-            {
-                if (std::string_view(subProp.name.value) == "All")
-                {
-                    Luau::AstType* retTy = unwrapSingleReturn(subProp.type);
-                    if (auto arr = retTy ? retTy->as<Luau::AstTypeTable>() : nullptr; arr && arr->indexer && arr->indexer->resultType)
-                    {
-                        if (auto ref = arr->indexer->resultType->as<Luau::AstTypeReference>(); ref && !ref->prefix)
-                            return std::string(ref->name.value);
-                    }
-                }
-            }
-
-            for (const Luau::AstTableProp& subProp : subTable->props)
-            {
-                if (std::string_view(subProp.name.value) == "Get")
-                {
-                    Luau::AstType* retTy = unwrapSingleReturn(subProp.type);
-                    if (auto unionType = retTy ? retTy->as<Luau::AstTypeUnion>() : nullptr)
-                    {
-                        Luau::AstType* single = nullptr;
-                        for (Luau::AstType* opt : unionType->types)
-                        {
-                            if (opt->is<Luau::AstTypeOptional>())
-                                continue;
-                            if (auto r = opt->as<Luau::AstTypeReference>(); r && !r->prefix && std::string_view(r->name.value) == "nil")
-                                continue;
-                            if (single)
-                            {
-                                single = nullptr;
-                                break;
-                            }
-                            single = opt;
-                        }
-                        retTy = single;
-                    }
-                    if (auto ref = retTy ? retTy->as<Luau::AstTypeReference>() : nullptr; ref && !ref->prefix)
-                        return std::string(ref->name.value);
-                }
-            }
-
-            return {};
-        }
-
-        bool visit(Luau::AstStatDeclareGlobal* global) override
+        if (auto global = stat->as<Luau::AstStatDeclareGlobal>())
         {
             const std::string_view globalName(global->name.value);
             if (globalName == "Content")
@@ -519,6 +741,7 @@ void BrickadiaContentIndex::indexDefinitionsFile(
                 {
                     for (const Luau::AstTableProp& prop : table->props)
                     {
+                        const std::string_view kindName(prop.name.value);
                         if (auto ref = prop.type ? prop.type->as<Luau::AstTypeReference>() : nullptr)
                         {
                             if (std::string_view(ref->name.value) != "ContentType")
@@ -528,16 +751,17 @@ void BrickadiaContentIndex::indexDefinitionsFile(
                             if (auto defRef = ref->parameters.data[0].type->as<Luau::AstTypeReference>())
                             {
                                 const std::string defName(defRef->name.value);
-                                const std::string kindName(prop.name.value);
-                                index.defTypeToContentKind[defName] = kindName;
-                                index.contentKindToDefType[kindName] = defName;
+                                defTypeToContentKind[defName] = std::string(kindName);
+                                contentKindToDefType[std::string(kindName)] = defName;
                             }
                         }
                         else if (auto subTable = prop.type ? prop.type->as<Luau::AstTypeTable>() : nullptr)
                         {
+                            if (!isValidLuauFieldIdentifier(kindName))
+                                continue;
                             std::string fallbackType = extractRegistryFallbackType(subTable);
-                            if (!fallbackType.empty())
-                                index.runtimeContentRegistries[std::string(prop.name.value)] = std::move(fallbackType);
+                            if (isValidLuauFieldIdentifier(fallbackType))
+                                runtimeContentRegistries[std::string(kindName)] = std::move(fallbackType);
                         }
                     }
                 }
@@ -546,22 +770,20 @@ void BrickadiaContentIndex::indexDefinitionsFile(
             {
                 if (auto table = global->type ? global->type->as<Luau::AstTypeTable>() : nullptr)
                 {
-                    index.componentGlobalHooks.clear();
+                    componentGlobalHooks.clear();
                     for (const Luau::AstTableProp& prop : table->props)
                     {
                         std::string doc = extractDocCommentAbove(sourceLines, prop.location.begin.line);
                         if (auto hook = parseHookFromType(prop.name.value, prop.type, std::move(doc)))
-                            index.componentGlobalHooks.push_back(std::move(*hook));
+                            componentGlobalHooks.push_back(std::move(*hook));
                     }
                 }
             }
-            return true;
         }
-
-        bool visit(Luau::AstStatDeclareExternType* ext) override
+        else if (auto ext = stat->as<Luau::AstStatDeclareExternType>())
         {
             ExternTypeMeta meta;
-            if (ext->superName)
+            if (ext->superName && isValidLuauFieldIdentifier(ext->superName->value))
                 meta.superName.assign(ext->superName->value);
 
             for (const Luau::AstDeclaredExternTypeProperty& prop : ext->props)
@@ -569,7 +791,8 @@ void BrickadiaContentIndex::indexDefinitionsFile(
                 const std::string_view propName(prop.name.value);
                 if (propName.size() > 2 && propName[0] == '_' && propName[1] == '_')
                 {
-                    if (auto ref = prop.ty ? prop.ty->as<Luau::AstTypeReference>() : nullptr; ref && !ref->prefix)
+                    if (auto ref = prop.ty ? prop.ty->as<Luau::AstTypeReference>() : nullptr;
+                        ref && !ref->prefix && isValidLuauFieldIdentifier(propName) && isValidLuauFieldIdentifier(ref->name.value))
                     {
                         meta.phantomField.assign(propName);
                         meta.phantomTargetType.assign(ref->name.value);
@@ -582,49 +805,54 @@ void BrickadiaContentIndex::indexDefinitionsFile(
                     meta.hooks.push_back(std::move(*hook));
             }
 
-            index.externTypeMetas[std::string(ext->name.value)] = std::move(meta);
-            return false;
+            if (isValidLuauFieldIdentifier(ext->name.value))
+                externTypeMetas[std::string(ext->name.value)] = std::move(meta);
         }
-    };
+    }
 
-    Pass1Visitor pass1{*this, sourceLines};
-    sourceModule.root->visit(&pass1);
-
-    struct AliasPassVisitor : Luau::AstVisitor
+    // Second top-level sweep: type aliases (after defTypeToContentKind is populated).
+    for (Luau::AstStat* stat : sourceModule.root->body)
     {
-        BrickadiaContentIndex& index;
+        auto alias = stat->as<Luau::AstStatTypeAlias>();
+        if (!alias)
+            continue;
 
-        explicit AliasPassVisitor(BrickadiaContentIndex& idx)
-            : index(idx)
+        const std::string aliasName(alias->name.value);
+
+        TypeAliasMeta aliasMeta;
+        if (alias->generics.size > 0)
         {
-        }
-
-        bool visit(Luau::AstStatTypeAlias* alias) override
-        {
-            const std::string aliasName(alias->name.value);
-            if (aliasName == "AssetId")
-                return false;
-
-            TypeAliasMeta aliasMeta;
-            if (alias->generics.size > 0)
+            aliasMeta.hasGenericParam = true;
+            Luau::AstGenericType* firstGen = alias->generics.data[0];
+            if (firstGen && firstGen->defaultValue && firstGen->defaultValue->is<Luau::AstTypeTable>())
+                aliasMeta.defaultIsTable = true;
+            for (Luau::AstGenericType* gen : alias->generics)
             {
-                aliasMeta.hasGenericParam = true;
-                Luau::AstGenericType* firstGen = alias->generics.data[0];
-                if (firstGen && firstGen->defaultValue && firstGen->defaultValue->is<Luau::AstTypeTable>())
-                    aliasMeta.defaultIsTable = true;
+                if (gen && !gen->defaultValue)
+                {
+                    aliasMeta.hasRequiredGenericParam = true;
+                    break;
+                }
             }
-            if (auto table = alias->type ? alias->type->as<Luau::AstTypeTable>() : nullptr)
-                aliasMeta.tablePropCount = table->props.size;
-            index.typeAliasMetas[aliasName] = aliasMeta;
-
-            if (auto target = index.extractAssetIdTarget(alias->type, /* allowArray= */ false))
-                index.typeAliasTargets[aliasName] = *target;
-            return false;
         }
-    };
+        for (Luau::AstGenericTypePack* pack : alias->genericPacks)
+        {
+            if (pack && !pack->defaultValue)
+            {
+                aliasMeta.hasRequiredGenericParam = true;
+                break;
+            }
+        }
+        if (auto table = alias->type ? alias->type->as<Luau::AstTypeTable>() : nullptr)
+            aliasMeta.tablePropCount = table->props.size;
+        typeAliasMetas[aliasName] = aliasMeta;
 
-    AliasPassVisitor aliasPass{*this};
-    sourceModule.root->visit(&aliasPass);
+        if (aliasName == "AssetId")
+            continue;
+
+        if (auto target = extractAssetIdTarget(alias->type, /* allowArray= */ false))
+            typeAliasTargets[aliasName] = *target;
+    }
 
     struct Pass2Visitor : Luau::AstVisitor
     {
@@ -695,133 +923,11 @@ void BrickadiaContentIndex::indexDefinitionsFile(
     sourceModule.root->visit(&pass2);
 }
 
-bool BrickadiaContentIndex::isOverlayRelevantDefinition(const ExtractedDefinition& def) const
-{
-    if (def.kind == "Struct" || def.kind == "Component")
-        return true;
-
-    const std::string regKind = resolveRuntimeOverlayKind(def.kind);
-    if (regKind.empty())
-        return !def.fields.empty() || !def.sourceId.empty();
-
-    auto it = runtimeContentRegistries.find(regKind);
-    if (it != runtimeContentRegistries.end() && registryUsesRecordFields(it->second))
-        return true;
-
-    return !def.fields.empty() || !def.sourceId.empty();
-}
-
-bool BrickadiaContentIndex::overlayDefinitionsEqual(
-    const std::vector<ExtractedDefinition>& a, const std::vector<ExtractedDefinition>& b) const
-{
-    size_t ia = 0;
-    size_t ib = 0;
-    while (true)
-    {
-        while (ia < a.size() && !isOverlayRelevantDefinition(a[ia]))
-            ++ia;
-        while (ib < b.size() && !isOverlayRelevantDefinition(b[ib]))
-            ++ib;
-
-        if (ia == a.size() || ib == b.size())
-            return ia == a.size() && ib == b.size();
-
-        const auto& da = a[ia++];
-        const auto& db = b[ib++];
-        const bool sameHeader = da.kind == db.kind && da.id == db.id && da.method == db.method && da.sourceId == db.sourceId;
-        if (!sameHeader || da.isAbstract != db.isAbstract || !(da.fields == db.fields))
-            return false;
-    }
-}
-
-bool BrickadiaContentIndex::externTypeInheritsFrom(std::string_view typeName, std::string_view ancestor) const
-{
-    std::string cur(typeName);
-    for (int depth = 0; depth < 16 && !cur.empty(); ++depth)
-    {
-        if (cur == ancestor)
-            return true;
-        auto it = externTypeMetas.find(cur);
-        if (it == externTypeMetas.end())
-            break;
-        cur = it->second.superName;
-    }
-    return false;
-}
-
-std::string BrickadiaContentIndex::resolveRuntimeOverlayKind(std::string_view kind) const
-{
-    const std::string key(kind);
-    if (runtimeContentRegistries.count(key) > 0)
-        return key;
-    for (const auto& [parent, subs] : definitionKindSubtypes())
-    {
-        for (const std::string& sub : subs)
-        {
-            if (sub == kind && runtimeContentRegistries.count(parent) > 0)
-                return parent;
-        }
-    }
-    return {};
-}
-
-bool BrickadiaContentIndex::registryUsesRecordFields(std::string_view returnType) const
-{
-    std::string cur(returnType);
-    for (int depth = 0; depth < 16 && !cur.empty(); ++depth)
-    {
-        auto it = externTypeMetas.find(cur);
-        if (it == externTypeMetas.end())
-            break;
-        for (const RuntimeHookMeta& hook : it->second.hooks)
-        {
-            auto aliasIt = typeAliasMetas.find(hook.eventType);
-            if (aliasIt != typeAliasMetas.end() && aliasIt->second.hasGenericParam && aliasIt->second.defaultIsTable)
-                return true;
-        }
-        cur = it->second.superName;
-    }
-    return false;
-}
-
-std::vector<BrickadiaContentIndex::RuntimeHookMeta> BrickadiaContentIndex::collectRegistryHooks(std::string_view returnType) const
-{
-    std::vector<std::string> chain;
-    std::string cur(returnType);
-    for (int depth = 0; depth < 16 && !cur.empty() && cur != "Asset" && cur != "Object"; ++depth)
-    {
-        chain.push_back(cur);
-        auto it = externTypeMetas.find(cur);
-        if (it == externTypeMetas.end())
-            break;
-        cur = it->second.superName;
-    }
-
-    std::vector<RuntimeHookMeta> hooks;
-    std::unordered_set<std::string> seen;
-    for (auto it = chain.rbegin(); it != chain.rend(); ++it)
-    {
-        auto metaIt = externTypeMetas.find(*it);
-        if (metaIt == externTypeMetas.end())
-            continue;
-        for (const RuntimeHookMeta& hook : metaIt->second.hooks)
-        {
-            auto aliasIt = typeAliasMetas.find(hook.eventType);
-            if (aliasIt == typeAliasMetas.end() || !aliasIt->second.hasGenericParam)
-                continue;
-            if (seen.insert(hook.name).second)
-                hooks.push_back(hook);
-        }
-    }
-    return hooks;
-}
-
 static std::filesystem::path normalizeStartDir(const std::filesystem::path& startPath)
 {
-    if (startPath.empty())
+    if (startPath.empty() || isUncOrDevicePath(startPath))
         return {};
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(startPath, ec) && !ec)
+    if (isRegularNonSymlinkFile(startPath))
         return startPath.parent_path();
     return startPath;
 }
@@ -832,21 +938,30 @@ std::optional<std::filesystem::path> discoverBrickadiaDefinitionFile(const std::
     if (dir.empty())
         return std::nullopt;
 
-    const std::filesystem::path leaf(fileName);
-    std::error_code ec;
+    const std::filesystem::path leaf = pathFromUtf8(fileName);
+    auto tryDirChain = [&](std::initializer_list<const char*> segments) -> std::optional<std::filesystem::path>
+    {
+        std::filesystem::path cur = dir;
+        for (const char* seg : segments)
+        {
+            cur /= seg;
+            if (!isNonSymlinkDirectory(cur))
+                return std::nullopt;
+        }
+        const std::filesystem::path candidate = cur / leaf;
+        if (isRegularNonSymlinkFile(candidate))
+            return candidate;
+        return std::nullopt;
+    };
+
     for (int depth = 0; depth < 5 && !dir.empty(); ++depth)
     {
-        const std::filesystem::path candidates[] = {
-            dir / ".types" / leaf,
-            dir / "Luau" / leaf,
-            dir / "Intermediate" / "Luau" / "BrickadiaEditor-Win64" / leaf,
-        };
-        for (const auto& candidate : candidates)
-        {
-            ec.clear();
-            if (std::filesystem::is_regular_file(candidate, ec) && !ec)
-                return candidate;
-        }
+        if (auto found = tryDirChain({".types"}))
+            return found;
+        if (auto found = tryDirChain({"Luau"}))
+            return found;
+        if (auto found = tryDirChain({"Intermediate", "Luau", "BrickadiaEditor-Win64"}))
+            return found;
 
         std::filesystem::path parent = dir.parent_path();
         if (parent == dir)
@@ -863,12 +978,10 @@ std::optional<std::filesystem::path> discoverTerrainDefinitionFile(const std::fi
     if (dir.empty())
         return std::nullopt;
 
-    std::error_code ec;
     for (int depth = 0; depth < 4 && !dir.empty(); ++depth)
     {
         const std::filesystem::path candidate = dir / "Terrain.d.luau";
-        ec.clear();
-        if (std::filesystem::is_regular_file(candidate, ec) && !ec)
+        if (isRegularNonSymlinkFile(candidate))
             return candidate;
 
         std::filesystem::path parent = dir.parent_path();
@@ -916,11 +1029,21 @@ static std::string normalizeDefinitionPackageName(std::string packageName)
     return packageName;
 }
 
-static std::string resolveWorkspaceFilePath(const Uri& rootUri, const std::string& configuredPath)
+static std::string resolveWorkspaceFilePath(const Uri& rootUri, const std::string& configuredPath, bool workspaceTrusted)
 {
     std::string expanded = resolvePath(configuredPath);
-    if (!rootUri.path.empty() && rootUri.scheme == "file" && !Luau::FileUtils::isAbsolutePath(expanded))
-        return rootUri.resolvePath(expanded).fsPath();
+    if (Luau::FileUtils::isUncOrDevicePath(expanded))
+        return {};
+    if (!Luau::FileUtils::isAbsolutePath(expanded))
+    {
+        if (!workspaceTrusted)
+            return {};
+        if (!rootUri.path.empty() && rootUri.scheme == "file")
+        {
+            std::string resolved = rootUri.resolvePath(expanded).fsPath();
+            return Luau::FileUtils::isUncOrDevicePath(resolved) ? std::string{} : resolved;
+        }
+    }
     return expanded;
 }
 
@@ -929,22 +1052,33 @@ BrickadiaResolvedTypes resolveWorkspaceTypeFiles(
     const std::unordered_map<std::string, std::string>& cliDefinitions,
     const std::unordered_map<std::string, std::string>& cliContentDefinitions,
     const std::vector<std::string>& cliDocumentationFiles,
-    const ClientTypesConfiguration& configTypes)
+    const ClientTypesConfiguration& configTypes,
+    bool workspaceTrusted)
 {
     BrickadiaResolvedTypes result;
 
     for (const auto& [pkg, file] : configTypes.definitionFiles)
-        result.definitionFiles.insert_or_assign(normalizeDefinitionPackageName(pkg), resolveWorkspaceFilePath(rootUri, file));
+    {
+        std::string resolved = resolveWorkspaceFilePath(rootUri, file, workspaceTrusted);
+        if (!resolved.empty())
+            result.definitionFiles.insert_or_assign(normalizeDefinitionPackageName(pkg), std::move(resolved));
+    }
     for (const auto& [pkg, file] : cliDefinitions)
         result.definitionFiles.insert_or_assign(normalizeDefinitionPackageName(pkg), resolvePath(file));
 
     for (const auto& [pkg, file] : configTypes.contentDefinitionFiles)
-        result.contentDefinitionFiles.insert_or_assign(normalizeDefinitionPackageName(pkg), resolveWorkspaceFilePath(rootUri, file));
+    {
+        std::string resolved = resolveWorkspaceFilePath(rootUri, file, workspaceTrusted);
+        if (!resolved.empty())
+            result.contentDefinitionFiles.insert_or_assign(normalizeDefinitionPackageName(pkg), std::move(resolved));
+    }
     for (const auto& [pkg, file] : cliContentDefinitions)
         result.contentDefinitionFiles.insert_or_assign(normalizeDefinitionPackageName(pkg), resolvePath(file));
 
     auto appendUniqueDoc = [&](const std::string& resolved)
     {
+        if (resolved.empty())
+            return;
         const Uri resolvedUri = Uri::file(resolved);
         for (const auto& existing : result.documentationFiles)
         {
@@ -955,12 +1089,15 @@ BrickadiaResolvedTypes resolveWorkspaceTypeFiles(
     };
 
     for (const auto& file : configTypes.documentationFiles)
-        appendUniqueDoc(resolveWorkspaceFilePath(rootUri, file));
+        appendUniqueDoc(resolveWorkspaceFilePath(rootUri, file, workspaceTrusted));
     for (const auto& file : cliDocumentationFiles)
         appendUniqueDoc(resolvePath(file));
 
+    if (!workspaceTrusted)
+        return result;
+
     const bool hasRootDir = !rootUri.path.empty() && rootUri.scheme == "file";
-    const std::filesystem::path rootDir = hasRootDir ? std::filesystem::path(rootUri.fsPath()) : std::filesystem::path{};
+    const std::filesystem::path rootDir = hasRootDir ? pathFromUtf8(rootUri.fsPath()) : std::filesystem::path{};
 
     std::optional<std::filesystem::path> discoveredTerrain;
     bool isTerrainWorkspace = result.definitionFiles.count("@terrain") > 0;
@@ -970,19 +1107,19 @@ BrickadiaResolvedTypes resolveWorkspaceTypeFiles(
         discoveredTerrain = discoverTerrainDefinitionFile(rootDir);
         if (discoveredTerrain)
         {
-            result.definitionFiles.emplace("@terrain", discoveredTerrain->string());
+            result.definitionFiles.emplace("@terrain", pathToUtf8(*discoveredTerrain));
             isTerrainWorkspace = true;
         }
         else if (auto discovered = discoverBrickadiaDefinitionFile(rootDir, "Brickadia.d.luau"))
         {
-            result.definitionFiles.emplace("@brickadia", discovered->string());
+            result.definitionFiles.emplace("@brickadia", pathToUtf8(*discovered));
         }
     }
 
     if (result.contentDefinitionFiles.empty() && !isTerrainWorkspace && cliDefinitions.empty() && hasRootDir)
     {
         if (auto discovered = discoverBrickadiaDefinitionFile(rootDir, "BrickadiaContent.d.luau"))
-            result.contentDefinitionFiles.emplace("@content", discovered->string());
+            result.contentDefinitionFiles.emplace("@content", pathToUtf8(*discovered));
     }
 
     if (result.documentationFiles.empty() && hasRootDir)
@@ -990,15 +1127,14 @@ BrickadiaResolvedTypes resolveWorkspaceTypeFiles(
         std::optional<std::filesystem::path> discoveredDocs;
         if (discoveredTerrain)
         {
-            std::error_code ec;
             const std::filesystem::path siblingDocs = discoveredTerrain->parent_path() / "BrickadiaDocs.json";
-            if (std::filesystem::is_regular_file(siblingDocs, ec) && !ec)
+            if (isRegularNonSymlinkFile(siblingDocs))
                 discoveredDocs = siblingDocs;
         }
         if (!discoveredDocs)
             discoveredDocs = discoverBrickadiaDefinitionFile(rootDir, "BrickadiaDocs.json");
         if (discoveredDocs)
-            appendUniqueDoc(discoveredDocs->string());
+            appendUniqueDoc(pathToUtf8(*discoveredDocs));
     }
 
     return result;

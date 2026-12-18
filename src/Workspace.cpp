@@ -401,7 +401,8 @@ void WorkspaceFolder::reloadDocumentation(const ClientConfiguration& configurati
         client ? client->definitionsFiles : std::unordered_map<std::string, std::string>{},
         client ? client->contentDefinitionsFiles : std::unordered_map<std::string, std::string>{},
         client ? client->documentationFiles : std::vector<std::string>{},
-        configuration.types);
+        configuration.types,
+        !client || client->workspaceTrusted);
     resolvedDocumentationFiles = std::move(resolvedTypes.documentationFiles);
     loadDocumentation();
 }
@@ -424,8 +425,10 @@ std::vector<std::pair<Uri, std::string>> WorkspaceFolder::getExternalWatchTarget
 
     auto maybeWatchFile = [&](const std::string& file, bool isDefFile)
     {
+        if (Luau::FileUtils::isUncOrDevicePath(file))
+            return;
         const Uri fileUri = resolveFileUri(rootUri, file);
-        if (fileUri.scheme != "file")
+        if (fileUri.scheme != "file" || !fileUri.authority.empty() || Luau::FileUtils::isUncOrDevicePath(fileUri.fsPath()))
             return;
         const std::filesystem::path fsPath(fileUri.fsPath());
         const std::filesystem::path parentDir = fsPath.parent_path();
@@ -503,6 +506,7 @@ Luau::CheckResult WorkspaceFolder::checkSimple(const Luau::ModuleName& moduleNam
     try
     {
         Luau::FrontendOptions options{/* retainFullTypeGraphs: */ false, /* forAutocomplete: */ false, /* runLintChecks: */ true};
+        options.moduleTimeLimitSec = 5.0;
         options.cancellationToken = cancellationToken;
         return frontend.check(moduleName, options);
     }
@@ -535,6 +539,7 @@ Luau::CheckResult WorkspaceFolder::checkStrict(
         frontend.markDirty(moduleName);
 
     Luau::FrontendOptions options{/* retainFullTypeGraphs: */ true, forAutocomplete, /* runLintChecks: */ true};
+    options.moduleTimeLimitSec = 5.0;
     options.cancellationToken = cancellationToken;
     return frontend.check(moduleName, options);
 }
@@ -554,40 +559,52 @@ void WorkspaceFolder::indexFiles(const ClientConfiguration& config)
     client->createWorkDoneProgress(kIndexProgressToken);
     client->sendWorkDoneProgressBegin(kIndexProgressToken, "Luau: Indexing");
 
+    constexpr size_t kMaxIndexFilesHardCap = 100000;
+    const size_t maxFiles = std::min(config.index.maxFiles, kMaxIndexFilesHardCap);
+
     std::vector<Luau::ModuleName> moduleNames;
     std::vector<std::string> directories{rootUri.fsPath()};
 
-    auto luauConfig = fileResolver.readConfigRec(rootUri, limits);
-    for (const auto& [aliasName, aliasInfo] : luauConfig.aliases)
+    if (client->workspaceTrusted)
     {
-        auto uri = resolveAliasLocation(aliasInfo);
-        if (!rootUri.isAncestorOf(uri))
+        auto luauConfig = fileResolver.readConfigRec(rootUri, limits);
+        for (const auto& [aliasName, aliasInfo] : luauConfig.aliases)
         {
-            if (uri.isDirectory())
-                directories.emplace_back(uri.fsPath());
-            else
-                moduleNames.emplace_back(fileResolver.getModuleName(uri));
+            auto uri = resolveAliasLocation(aliasInfo);
+            if (!rootUri.isAncestorOf(uri))
+            {
+                const std::string aliasPath = uri.fsPath();
+                if (Luau::FileUtils::isUncOrDevicePath(aliasPath))
+                    continue;
+                if (uri.isDirectory())
+                    directories.emplace_back(aliasPath);
+                else
+                    moduleNames.emplace_back(fileResolver.getModuleName(uri));
+            }
         }
     }
 
     bool sentMessage = false;
     for (const auto& directory : directories)
     {
+        if (moduleNames.size() >= maxFiles)
+            break;
+
         client->sendTrace("workspace: indexing files from '" + directory + "'");
-        Luau::FileUtils::traverseDirectoryRecursive(directory,
-            [&](auto& path)
+        Luau::FileUtils::traverseDirectoryRecursiveWhile(directory,
+            [&](auto& path) -> bool
             {
-                if (moduleNames.size() >= config.index.maxFiles)
+                if (moduleNames.size() >= maxFiles)
                 {
                     if (!sentMessage)
                     {
                         client->sendWindowMessage(
-                            lsp::MessageType::Warning, "The maximum workspace index limit (" + std::to_string(config.index.maxFiles) +
+                            lsp::MessageType::Warning, "The maximum workspace index limit (" + std::to_string(maxFiles) +
                                                            ") has been hit. This may cause some language features to only work partially "
                                                            "(Find All References, Rename). If necessary, consider increasing the limit");
                         sentMessage = true;
                     }
-                    return;
+                    return false;
                 }
 
                 auto uri = Uri::file(path);
@@ -597,6 +614,7 @@ void WorkspaceFolder::indexFiles(const ClientConfiguration& config)
                     auto moduleName = fileResolver.getModuleName(uri);
                     moduleNames.emplace_back(moduleName);
                 }
+                return true;
             });
     }
 
@@ -754,6 +772,8 @@ void WorkspaceFolder::registerTypes(const std::vector<std::string>& disabledGlob
     for (const auto& [packageName, definitionsFile] : definitionsFilesToProcess)
     {
         auto resolvedFilePath = resolvePath(definitionsFile);
+        if (Luau::FileUtils::isUncOrDevicePath(resolvedFilePath))
+            continue;
         client->sendLogMessage(lsp::MessageType::Info, "Loading definitions file: " + packageName + " - " + resolvedFilePath);
 
         auto definitionsContents = Luau::FileUtils::readFile(resolvedFilePath);
@@ -853,6 +873,8 @@ void WorkspaceFolder::registerEnvironment(
             for (const auto& [packageName, definitionsFile] : sortedFiles)
             {
                 auto resolvedFilePath = resolvePath(definitionsFile);
+                if (Luau::FileUtils::isUncOrDevicePath(resolvedFilePath))
+                    continue;
                 brickadiaContent.addDefinitionsFilePath(resolvedFilePath);
                 client->sendLogMessage(lsp::MessageType::Info, "Loading definitions file: " + packageName + " - " + resolvedFilePath);
 
@@ -907,60 +929,67 @@ static Luau::LoadDefinitionFileResult loadOverlayDefinitionFile(Luau::Frontend& 
 
     Luau::InternalErrorReporter iceHandler{frontend.onInternalError, sourceModule.name};
     Luau::ModulePtr checkedModule;
-    if (frontend.getLuauSolverMode() == Luau::SolverMode::New)
+    try
     {
-        Luau::Frontend::Stats dummyStats;
-        checkedModule = Luau::check(
-            sourceModule,
-            Luau::Mode::Definition,
-            {},
-            frontend.builtinTypes,
-            Luau::NotNull{&iceHandler},
-            Luau::NotNull{&frontend.moduleResolver},
-            Luau::NotNull{frontend.fileResolver},
-            baseScope,
-            frontend.globals.globalTypeFunctionScope,
-            {},
-            frontend.options,
-            {},
-            /* recordJsonLog */ false,
-            dummyStats,
-            {});
+        if (frontend.getLuauSolverMode() == Luau::SolverMode::New)
+        {
+            Luau::Frontend::Stats dummyStats;
+            checkedModule = Luau::check(
+                sourceModule,
+                Luau::Mode::Definition,
+                {},
+                frontend.builtinTypes,
+                Luau::NotNull{&iceHandler},
+                Luau::NotNull{&frontend.moduleResolver},
+                Luau::NotNull{frontend.fileResolver},
+                baseScope,
+                frontend.globals.globalTypeFunctionScope,
+                {},
+                frontend.options,
+                {},
+                /* recordJsonLog */ false,
+                dummyStats,
+                {});
+        }
+        else
+        {
+            Luau::TypeChecker typeChecker(
+                frontend.globals.globalScope, &frontend.moduleResolver, frontend.builtinTypes, &iceHandler);
+            checkedModule = typeChecker.check(sourceModule, Luau::Mode::Definition, baseScope);
+        }
+
+        if (!checkedModule || !checkedModule->errors.empty())
+            return Luau::LoadDefinitionFileResult{false, std::move(parseResult), std::move(sourceModule), std::move(checkedModule)};
+
+        targetScope->bindings.clear();
+        targetScope->exportedTypeBindings.clear();
+
+        Luau::CloneState cloneState{frontend.globals.builtinTypes};
+        std::vector<Luau::TypeId> typesToPersist;
+        typesToPersist.reserve(checkedModule->declaredGlobals.size() + checkedModule->exportedTypeBindings.size());
+
+        for (const auto& [name, ty] : checkedModule->declaredGlobals)
+        {
+            Luau::TypeId globalTy = Luau::clone(ty, targetArena, cloneState);
+            targetScope->bindings[frontend.globals.globalNames.names->getOrAdd(name.c_str())] = {globalTy, Luau::Location(), false, {}, {}};
+            typesToPersist.push_back(globalTy);
+        }
+
+        for (const auto& [name, ty] : checkedModule->exportedTypeBindings)
+        {
+            Luau::TypeFun globalTy = Luau::clone(ty, targetArena, cloneState);
+            targetScope->exportedTypeBindings[name] = globalTy;
+            typesToPersist.push_back(globalTy.type);
+        }
+
+        for (Luau::TypeId ty : typesToPersist)
+            Luau::persist(ty);
+        Luau::freeze(targetArena);
     }
-    else
+    catch (const std::exception&)
     {
-        Luau::TypeChecker typeChecker(
-            frontend.globals.globalScope, &frontend.moduleResolver, frontend.builtinTypes, &iceHandler);
-        checkedModule = typeChecker.check(sourceModule, Luau::Mode::Definition, baseScope);
+        return Luau::LoadDefinitionFileResult{false, std::move(parseResult), std::move(sourceModule), nullptr};
     }
-
-    if (!checkedModule || !checkedModule->errors.empty())
-        return Luau::LoadDefinitionFileResult{false, std::move(parseResult), std::move(sourceModule), std::move(checkedModule)};
-
-    targetScope->bindings.clear();
-    targetScope->exportedTypeBindings.clear();
-
-    Luau::CloneState cloneState{frontend.globals.builtinTypes};
-    std::vector<Luau::TypeId> typesToPersist;
-    typesToPersist.reserve(checkedModule->declaredGlobals.size() + checkedModule->exportedTypeBindings.size());
-
-    for (const auto& [name, ty] : checkedModule->declaredGlobals)
-    {
-        Luau::TypeId globalTy = Luau::clone(ty, targetArena, cloneState);
-        targetScope->bindings[frontend.globals.globalNames.names->getOrAdd(name.c_str())] = {globalTy, Luau::Location(), false, {}, {}};
-        typesToPersist.push_back(globalTy);
-    }
-
-    for (const auto& [name, ty] : checkedModule->exportedTypeBindings)
-    {
-        Luau::TypeFun globalTy = Luau::clone(ty, targetArena, cloneState);
-        targetScope->exportedTypeBindings[name] = globalTy;
-        typesToPersist.push_back(globalTy.type);
-    }
-
-    for (Luau::TypeId ty : typesToPersist)
-        Luau::persist(ty);
-    Luau::freeze(targetArena);
 
     return Luau::LoadDefinitionFileResult{true, std::move(parseResult), std::move(sourceModule), std::move(checkedModule)};
 }
@@ -1087,18 +1116,21 @@ void WorkspaceFolder::setupWithConfiguration(const ClientConfiguration& configur
     {
         appliedFirstTimeConfiguration = true;
 
+        const bool workspaceTrusted = !client || client->workspaceTrusted;
         BrickadiaResolvedTypes resolvedTypes = resolveWorkspaceTypeFiles(
             rootUri,
             client ? client->definitionsFiles : std::unordered_map<std::string, std::string>{},
             client ? client->contentDefinitionsFiles : std::unordered_map<std::string, std::string>{},
             client ? client->documentationFiles : std::vector<std::string>{},
-            configuration.types);
+            configuration.types,
+            workspaceTrusted);
         resolvedDefinitionsFiles = std::move(resolvedTypes.definitionFiles);
         resolvedContentDefinitionsFiles = std::move(resolvedTypes.contentDefinitionFiles);
         resolvedDocumentationFiles = std::move(resolvedTypes.documentationFiles);
         fileResolver.hasContentDefinitions = !resolvedContentDefinitionsFiles.empty();
 
         brickadiaContent.setWorkspaceRoot(rootUri);
+        brickadiaContent.setWorkspaceTrusted(workspaceTrusted);
         for (const auto& [_, file] : resolvedContentDefinitionsFiles)
             brickadiaContent.addDefinitionsFilePath(resolvePath(file));
         for (const auto& [_, file] : resolvedDefinitionsFiles)
@@ -1117,8 +1149,8 @@ void WorkspaceFolder::setupWithConfiguration(const ClientConfiguration& configur
 
     platform->setupWithConfiguration(configuration);
 
-    // Configure plugins
-    if (configuration.plugins.enabled && !configuration.plugins.paths.empty())
+    // Configure plugins (disabled in untrusted workspaces)
+    if ((!client || client->workspaceTrusted) && configuration.plugins.enabled && !configuration.plugins.paths.empty())
     {
         client->sendTrace("workspace: configuring plugins");
 

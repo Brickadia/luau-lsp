@@ -16,6 +16,7 @@ std::vector<std::string> getUtf8CommandLineArgs();
 #endif
 
 bool isAbsolutePath(std::string_view path);
+bool isUncOrDevicePath(std::string_view path);
 
 std::optional<std::string> readFile(const std::string& name);
 bool writeFileIfModified(const std::string& name, const std::string& content);
@@ -28,6 +29,7 @@ bool isDirectory(const std::string& path);
 // LUAU-LSP DEVIATION: 'traverseDirectory' is non-recursive and matches on directory names. There is a separate recursive function
 bool traverseDirectory(const std::string& path, const std::function<void(const std::string& name)>& callback);
 bool traverseDirectoryRecursive(const std::string& path, const std::function<void(const std::string& name)>& callback);
+bool traverseDirectoryRecursiveWhile(const std::string& path, const std::function<bool(const std::string& name)>& callback);
 
 std::string normalizePath(std::string_view path);
 std::string resolvePath(std::string_view relativePath, std::string_view baseFilePath);

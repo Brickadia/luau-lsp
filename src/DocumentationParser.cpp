@@ -1,9 +1,12 @@
+#include "LSP/BoundedJson.hpp"
 #include "LSP/DocumentationParser.hpp"
 #include "LSP/Workspace.hpp"
 #include "LSP/LuauExt.hpp"
 #include "LuauFileUtils.hpp"
+#include <filesystem>
 #include <regex>
 #include <algorithm>
+#include <unordered_set>
 
 Luau::FunctionParameterDocumentation parseDocumentationParameter(const json& j)
 {
@@ -24,14 +27,34 @@ void parseDocumentation(const std::vector<std::string>& documentationFiles, Luau
         return;
     }
 
+    constexpr uintmax_t kMaxDocumentationFileBytes = 64u * 1024u * 1024u;
     for (auto& documentationFile : documentationFiles)
     {
         auto resolvedFilePath = resolvePath(documentationFile);
+        if (Luau::FileUtils::isUncOrDevicePath(resolvedFilePath))
+        {
+            client->sendLogMessage(lsp::MessageType::Warning, "Refusing to read UNC/device documentation path: " + resolvedFilePath);
+            continue;
+        }
+        std::error_code sizeEc;
+#ifdef _WIN32
+        const std::filesystem::path docFsPath(Luau::FileUtils::fromUtf8(resolvedFilePath));
+#else
+        const std::filesystem::path docFsPath(resolvedFilePath);
+#endif
+        const uintmax_t docSize = std::filesystem::file_size(docFsPath, sizeEc);
+        if (!sizeEc && docSize > kMaxDocumentationFileBytes)
+        {
+            client->sendLogMessage(lsp::MessageType::Error, "Documentation file exceeds size limit: " + resolvedFilePath);
+            continue;
+        }
         if (auto contents = Luau::FileUtils::readFile(resolvedFilePath))
         {
             try
             {
-                auto docs = json::parse(*contents);
+                auto docs = parseJsonBounded(*contents, /*maxDepth=*/32, /*maxNodes=*/500000);
+                if (docs.is_discarded() || !docs.is_object())
+                    throw std::runtime_error("Invalid or excessively nested documentation JSON");
                 for (auto& [symbol, info] : docs.items())
                 {
                     std::string documentation;
@@ -98,27 +121,55 @@ void parseDocumentation(const std::vector<std::string>& documentationFiles, Luau
     }
 }
 
-static std::string resolveDocumentationText(const Luau::DocumentationDatabase& database, const std::string& textOrSymbol)
+static bool isSafeLearnMoreLink(std::string_view url)
+{
+    if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0)
+        return false;
+    for (unsigned char c : url)
+    {
+        if (c <= 0x20 || c == 0x7F || c == '<' || c == '>' || c == '(' || c == ')' || c == '"' || c == '\'' || c == '\\')
+            return false;
+    }
+    return true;
+}
+
+static std::optional<std::string> printDocumentationImpl(const Luau::DocumentationDatabase& database, const Luau::DocumentationSymbol& symbol,
+    bool includeParamsAndReturns, std::unordered_set<Luau::DocumentationSymbol>& visited, int depth);
+
+static std::string resolveDocumentationTextImpl(const Luau::DocumentationDatabase& database, const std::string& textOrSymbol,
+    std::unordered_set<Luau::DocumentationSymbol>& visited, int depth)
 {
     if (textOrSymbol.empty())
         return "";
-    if (auto resolved = printDocumentation(database, textOrSymbol, /* includeParamsAndReturns= */ false))
+    if (auto resolved = printDocumentationImpl(database, textOrSymbol, /* includeParamsAndReturns= */ false, visited, depth))
         return *resolved;
     return textOrSymbol;
 }
 
-/// Returns a markdown string of the provided documentation
-/// If we can't find any documentation for the given symbol, then we return nullopt
-std::optional<std::string> printDocumentation(
-    const Luau::DocumentationDatabase& database, const Luau::DocumentationSymbol& symbol, bool includeParamsAndReturns)
+static std::optional<std::string> printDocumentationImpl(const Luau::DocumentationDatabase& database, const Luau::DocumentationSymbol& symbol,
+    bool includeParamsAndReturns, std::unordered_set<Luau::DocumentationSymbol>& visited, int depth)
 {
+    constexpr int kMaxDocumentationDepth = 16;
+    if (depth >= kMaxDocumentationDepth || !visited.insert(symbol).second)
+        return std::nullopt;
+
+    struct VisitedGuard
+    {
+        std::unordered_set<Luau::DocumentationSymbol>& set;
+        const Luau::DocumentationSymbol& sym;
+        ~VisitedGuard()
+        {
+            set.erase(sym);
+        }
+    } guard{visited, symbol};
+
     if (auto documentation = database.find(symbol))
     {
         std::string result;
         if (auto* basic = documentation->get_if<Luau::BasicDocumentation>())
         {
             result = basic->documentation;
-            if (!basic->learnMoreLink.empty())
+            if (isSafeLearnMoreLink(basic->learnMoreLink))
                 result += "\n\n[Learn More](" + basic->learnMoreLink + ")";
             if (!basic->codeSample.empty())
                 result += "\n\n" + codeBlock("luau", basic->codeSample);
@@ -145,11 +196,11 @@ std::optional<std::string> printDocumentation(
                     result += "**Parameters**\n";
                     for (const auto& param : func->parameters)
                     {
-                        auto paramDoc = resolveDocumentationText(database, param.documentation);
+                        auto paramDoc = resolveDocumentationTextImpl(database, param.documentation, visited, depth + 1);
                         if (paramDoc.empty())
                             continue;
                         if (!param.name.empty())
-                            result += "\n- `" + param.name + "` " + paramDoc;
+                            result += "\n- " + inlineCode(param.name) + " " + paramDoc;
                         else
                             result += "\n- " + paramDoc;
                     }
@@ -172,13 +223,13 @@ std::optional<std::string> printDocumentation(
                     result += "**Returns**\n";
                     for (const auto& ret : func->returns)
                     {
-                        auto retDoc = resolveDocumentationText(database, ret);
+                        auto retDoc = resolveDocumentationTextImpl(database, ret, visited, depth + 1);
                         if (!retDoc.empty())
                             result += "\n- " + retDoc;
                     }
                 }
             }
-            if (!func->learnMoreLink.empty())
+            if (isSafeLearnMoreLink(func->learnMoreLink))
                 result += "\n\n[Learn More](" + func->learnMoreLink + ")";
             if (!func->codeSample.empty())
                 result += "\n\n" + codeBlock("luau", func->codeSample);
@@ -188,7 +239,8 @@ std::optional<std::string> printDocumentation(
             if (overloaded->overloads.size() > 0)
             {
                 // Use the first overload
-                if (auto firstOverloadDocs = printDocumentation(database, overloaded->overloads.begin()->second, includeParamsAndReturns))
+                if (auto firstOverloadDocs =
+                        printDocumentationImpl(database, overloaded->overloads.begin()->second, includeParamsAndReturns, visited, depth + 1))
                     result = *firstOverloadDocs;
 
                 auto remainingOverloads = overloaded->overloads.size() - 1;
@@ -198,7 +250,7 @@ std::optional<std::string> printDocumentation(
         else if (auto* tbl = documentation->get_if<Luau::TableDocumentation>())
         {
             result = tbl->documentation;
-            if (!tbl->learnMoreLink.empty())
+            if (isSafeLearnMoreLink(tbl->learnMoreLink))
                 result += "\n\n[Learn More](" + tbl->learnMoreLink + ")";
             if (!tbl->codeSample.empty())
                 result += "\n\n" + codeBlock("luau", tbl->codeSample);
@@ -207,6 +259,21 @@ std::optional<std::string> printDocumentation(
     }
 
     return std::nullopt;
+}
+
+static std::string resolveDocumentationText(const Luau::DocumentationDatabase& database, const std::string& textOrSymbol)
+{
+    std::unordered_set<Luau::DocumentationSymbol> visited;
+    return resolveDocumentationTextImpl(database, textOrSymbol, visited, 0);
+}
+
+/// Returns a markdown string of the provided documentation
+/// If we can't find any documentation for the given symbol, then we return nullopt
+std::optional<std::string> printDocumentation(
+    const Luau::DocumentationDatabase& database, const Luau::DocumentationSymbol& symbol, bool includeParamsAndReturns)
+{
+    std::unordered_set<Luau::DocumentationSymbol> visited;
+    return printDocumentationImpl(database, symbol, includeParamsAndReturns, visited, 0);
 }
 
 std::optional<std::string> printParameterDocumentation(
@@ -555,7 +622,7 @@ struct AttachCommentsVisitor : public Luau::AstVisitor
 
 std::vector<Luau::Comment> getCommentLocations(const Luau::SourceModule* module, const Luau::Location& node)
 {
-    if (!module)
+    if (!module || !module->root)
         return {};
 
     AttachCommentsVisitor visitor{node, module->commentLocations};

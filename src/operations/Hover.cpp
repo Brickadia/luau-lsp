@@ -601,7 +601,7 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
     opts.hideTableKind = !config.hover.showTableKinds;
     opts.hideTableAliasExpansions = true;
     opts.declarationOrder = true;
-    opts.maxTypeLength = 0;
+    opts.maxTypeLength = 16384;
     opts.scope = scope;
     // A declaration shows its own fields. Anything that only has the type shows its name.
     bool isDeclaration = typeAliasInformation || node->is<Luau::AstTypeTable>();

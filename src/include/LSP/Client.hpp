@@ -33,6 +33,8 @@ struct Client
     Luau::DocumentationDatabase documentation{};
     /// Global configuration. These are the default settings that we will use if we don't have the workspace stored in configStore
     ClientConfiguration globalConfig{};
+    /// Whether the active VS Code workspace is trusted (false in Restricted Mode).
+    bool workspaceTrusted = true;
 
     virtual ClientConfiguration getConfiguration(const lsp::DocumentUri& uri) = 0;
 

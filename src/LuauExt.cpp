@@ -7,6 +7,7 @@
 #include "Luau/ToString.h"
 #include "Luau/PrettyPrinter.h"
 #include "Luau/TypeInfer.h"
+#include "LSP/BoundedJson.hpp"
 #include "LSP/LuauExt.hpp"
 #include "LSP/Utils.hpp"
 
@@ -48,7 +49,9 @@ std::optional<nlohmann::json> parseDefinitionsFileMetadata(const std::string& de
     if (Luau::startsWith(firstLine, "--#METADATA#"))
     {
         firstLine = firstLine.substr(12);
-        return json::parse(firstLine);
+        auto parsed = parseJsonBounded(firstLine, /*maxDepth=*/16, /*maxNodes=*/10000);
+        if (!parsed.is_discarded())
+            return parsed;
     }
     return std::nullopt;
 }
@@ -72,7 +75,7 @@ std::string toStringNamedFunction(const Luau::ModulePtr& module, const Luau::Fun
     opts.hideTableKind = stringOpts.hideTableKind;
     opts.useLineBreaks = stringOpts.multiline;
     opts.hideFunctionSelfArgument = stringOpts.hideSelf;
-    opts.maxTypeLength = 0;
+    opts.maxTypeLength = 16384;
     if (scope)
         opts.scope = *scope;
     auto functionString = Luau::toStringNamedFunction("", *ftv, opts);

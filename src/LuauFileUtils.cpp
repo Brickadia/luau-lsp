@@ -29,6 +29,8 @@ namespace Luau::FileUtils
 #ifdef _WIN32
 std::wstring fromUtf8(const std::string& path)
 {
+    if (path.empty())
+        return {};
     size_t result = MultiByteToWideChar(CP_UTF8, 0, path.data(), int(path.size()), nullptr, 0);
     LUAU_ASSERT(result);
 
@@ -40,6 +42,8 @@ std::wstring fromUtf8(const std::string& path)
 
 std::string toUtf8(const std::wstring& path)
 {
+    if (path.empty())
+        return {};
     size_t result = WideCharToMultiByte(CP_UTF8, 0, path.data(), int(path.size()), nullptr, 0, nullptr, nullptr);
     LUAU_ASSERT(result);
 
@@ -214,9 +218,22 @@ static void joinPaths(std::basic_string<Ch>& str, const Ch* lhs, const Ch* rhs)
     str += rhs;
 }
 
-#ifdef _WIN32
-static bool traverseDirectoryRec(const std::wstring& path, const std::function<void(const std::string& name)>& callback, bool recursive)
+bool isUncOrDevicePath(std::string_view path)
 {
+    if (path.find('\0') != std::string_view::npos)
+        return true;
+    auto isSep = [](char c) { return c == '\\' || c == '/'; };
+    return path.size() >= 2 && isSep(path[0]) && isSep(path[1]);
+}
+
+#ifdef _WIN32
+static bool traverseDirectoryRec(
+    const std::wstring& path, const std::function<bool(const std::string& name)>& callback, bool recursive, bool& keepGoing, int depth = 0)
+{
+    constexpr int kMaxTraversalDepth = 64;
+    if (!keepGoing || depth > kMaxTraversalDepth)
+        return true;
+
     std::wstring query = toExtendedLengthPath(path + std::wstring(L"/*"));
 
     WIN32_FIND_DATAW data;
@@ -240,16 +257,17 @@ static bool traverseDirectoryRec(const std::wstring& path, const std::function<v
             else if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
             {
                 if (recursive)
-                    traverseDirectoryRec(buf, callback, recursive);
-                else
-                    callback(toUtf8(buf));
+                    traverseDirectoryRec(buf, callback, recursive, keepGoing, depth + 1);
+                else if (!callback(toUtf8(buf)))
+                    keepGoing = false;
             }
             else
             {
-                callback(toUtf8(buf));
+                if (!callback(toUtf8(buf)))
+                    keepGoing = false;
             }
         }
-    } while (FindNextFileW(h, &data));
+    } while (keepGoing && FindNextFileW(h, &data));
 
     FindClose(h);
 
@@ -258,16 +276,29 @@ static bool traverseDirectoryRec(const std::wstring& path, const std::function<v
 
 bool traverseDirectory(const std::string& path, const std::function<void(const std::string& name)>& callback)
 {
-    return traverseDirectoryRec(fromUtf8(path), callback, /* recursive= */ false);
+    bool keepGoing = true;
+    return traverseDirectoryRec(fromUtf8(path), [&](const std::string& name) { callback(name); return true; }, /* recursive= */ false, keepGoing);
 }
 
 bool traverseDirectoryRecursive(const std::string& path, const std::function<void(const std::string& name)>& callback)
 {
-    return traverseDirectoryRec(fromUtf8(path), callback, /* recursive= */ true);
+    bool keepGoing = true;
+    return traverseDirectoryRec(fromUtf8(path), [&](const std::string& name) { callback(name); return true; }, /* recursive= */ true, keepGoing);
+}
+
+bool traverseDirectoryRecursiveWhile(const std::string& path, const std::function<bool(const std::string& name)>& callback)
+{
+    bool keepGoing = true;
+    return traverseDirectoryRec(fromUtf8(path), callback, /* recursive= */ true, keepGoing);
 }
 #else
-static bool traverseDirectoryRec(const std::string& path, const std::function<void(const std::string& name)>& callback, bool recursive)
+static bool traverseDirectoryRec(
+    const std::string& path, const std::function<bool(const std::string& name)>& callback, bool recursive, bool& keepGoing, int depth = 0)
 {
+    constexpr int kMaxTraversalDepth = 64;
+    if (!keepGoing || depth > kMaxTraversalDepth)
+        return true;
+
     int fd = open(path.c_str(), O_DIRECTORY);
     DIR* dir = fdopendir(fd);
 
@@ -276,8 +307,11 @@ static bool traverseDirectoryRec(const std::string& path, const std::function<vo
 
     std::string buf;
 
-    while (dirent* entry = readdir(dir))
+    while (keepGoing)
     {
+        dirent* entry = readdir(dir);
+        if (!entry)
+            break;
         const dirent& data = *entry;
 
         if (strcmp(data.d_name, ".") != 0 && strcmp(data.d_name, "..") != 0)
@@ -295,7 +329,7 @@ static bool traverseDirectoryRec(const std::string& path, const std::function<vo
             {
                 struct stat st = {};
 #ifdef _ATFILE_SOURCE
-                fstatat(fd, data.d_name, &st, 0);
+                fstatat(fd, data.d_name, &st, AT_SYMLINK_NOFOLLOW);
 #else
                 lstat(buf.c_str(), &st);
 #endif
@@ -306,13 +340,14 @@ static bool traverseDirectoryRec(const std::string& path, const std::function<vo
             if (mode == S_IFDIR)
             {
                 if (recursive)
-                    traverseDirectoryRec(buf, callback, recursive);
-                else
-                    callback(buf);
+                    traverseDirectoryRec(buf, callback, recursive, keepGoing, depth + 1);
+                else if (!callback(buf))
+                    keepGoing = false;
             }
             else if (mode == S_IFREG)
             {
-                callback(buf);
+                if (!callback(buf))
+                    keepGoing = false;
             }
             else if (mode == S_IFLNK)
             {
@@ -328,12 +363,20 @@ static bool traverseDirectoryRec(const std::string& path, const std::function<vo
 
 bool traverseDirectory(const std::string& path, const std::function<void(const std::string& name)>& callback)
 {
-    return traverseDirectoryRec(path, callback, /* recursive= */ false);
+    bool keepGoing = true;
+    return traverseDirectoryRec(path, [&](const std::string& name) { callback(name); return true; }, /* recursive= */ false, keepGoing);
 }
 
 bool traverseDirectoryRecursive(const std::string& path, const std::function<void(const std::string& name)>& callback)
 {
-    return traverseDirectoryRec(path, callback, /* recursive= */ true);
+    bool keepGoing = true;
+    return traverseDirectoryRec(path, [&](const std::string& name) { callback(name); return true; }, /* recursive= */ true, keepGoing);
+}
+
+bool traverseDirectoryRecursiveWhile(const std::string& path, const std::function<bool(const std::string& name)>& callback)
+{
+    bool keepGoing = true;
+    return traverseDirectoryRec(path, callback, /* recursive= */ true, keepGoing);
 }
 #endif
 

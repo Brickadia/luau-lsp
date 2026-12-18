@@ -71,6 +71,7 @@ int startLanguageServer(const argparse::ArgumentParser& program)
 #endif
     }
 
+#ifndef NDEBUG
     // Debug loop: set a breakpoint inside while loop to attach debugger before init
     if (program.is_used("--delay-startup"))
     {
@@ -80,6 +81,7 @@ int startLanguageServer(const argparse::ArgumentParser& program)
             d = 4;
         }
     }
+#endif
 
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
@@ -95,6 +97,11 @@ int startLanguageServer(const argparse::ArgumentParser& program)
     std::optional<Luau::Config> defaultConfig = std::nullopt;
     if (baseLuaurc)
     {
+        if (Luau::FileUtils::isUncOrDevicePath(*baseLuaurc))
+        {
+            std::cerr << "Refusing to read UNC/device base .luaurc path '" << *baseLuaurc << "'\n";
+            return 1;
+        }
         if (std::optional<std::string> contents = Luau::FileUtils::readFile(*baseLuaurc))
         {
             defaultConfig = Luau::Config{};
@@ -130,7 +137,7 @@ int startLanguageServer(const argparse::ArgumentParser& program)
     }
     else
     {
-        transport = std::make_unique<StdioTransport>();
+        transport = StdioTransport::createIsolated();
     }
 
     LSPClient client{std::move(transport)};

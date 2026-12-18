@@ -23,6 +23,8 @@ struct BrzBlobEntry
 class BrzArchive
 {
 public:
+    static constexpr size_t kMaxBlobUncompressedSize = 64u * 1024u * 1024u;
+
     static std::optional<BrzArchive> open(const std::filesystem::path& path);
 
     const std::filesystem::path& archivePath() const
@@ -35,8 +37,8 @@ public:
         return fileEntries;
     }
 
-    std::optional<std::string> readFile(const std::string& relativePath) const;
-    std::optional<std::string> readEntry(const BrzFileEntry& entry) const;
+    std::optional<std::string> readFile(const std::string& relativePath, size_t maxBytes = kMaxBlobUncompressedSize) const;
+    std::optional<std::string> readEntry(const BrzFileEntry& entry, size_t maxBytes = kMaxBlobUncompressedSize) const;
 
 private:
     std::filesystem::path path;

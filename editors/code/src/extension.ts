@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { execFile } from "child_process";
 import * as os from "os";
+import * as path from "path";
 import {
   CloseAction,
   CloseHandlerResult,
@@ -101,23 +102,21 @@ const resolveServerBinaryPath = async (
   const serverBinConfig = utils.resolvePath(
     serverConfiguration.get("path", "").trim(),
   );
-  const serverBinUri =
-    vscode.workspace.workspaceFolders &&
-    vscode.workspace.workspaceFolders.length > 0
-      ? utils.resolveUri(
-          vscode.workspace.workspaceFolders[0].uri,
-          serverBinConfig,
-        )
-      : vscode.Uri.file(serverBinConfig);
-
-  if (serverBinConfig !== "" && (await utils.exists(serverBinUri))) {
-    return serverBinUri.fsPath;
-  }
 
   if (serverBinConfig !== "") {
-    vscode.window.showWarningMessage(
-      `Server binary at path \`${serverBinUri.fsPath}\` does not exist, falling back to bundled binary`,
-    );
+    if (!path.isAbsolute(serverBinConfig)) {
+      vscode.window.showWarningMessage(
+        `Server binary path \`${serverBinConfig}\` must be absolute, falling back to bundled binary`,
+      );
+    } else {
+      const serverBinUri = vscode.Uri.file(serverBinConfig);
+      if (await utils.exists(serverBinUri)) {
+        return serverBinUri.fsPath;
+      }
+      vscode.window.showWarningMessage(
+        `Server binary at path \`${serverBinUri.fsPath}\` does not exist, falling back to bundled binary`,
+      );
+    }
   }
 
   return vscode.Uri.joinPath(
@@ -303,6 +302,7 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
         vscode.window.showWarningMessage(
           `Invalid FFlag name: '${name}'. It can only contain alphanumeric characters`,
         );
+        continue;
       }
 
       name = name.trim();
@@ -342,23 +342,34 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
   // Handle base luaurc
   const baseLuaurcConfig = serverConfiguration.get<string>("baseLuaurc");
   if (baseLuaurcConfig) {
-    const uri = resolveWorkspacePath(baseLuaurcConfig);
-    if (await utils.exists(uri)) {
-      addArg(`--base-luaurc=${uri.fsPath}`);
+    const expandedBase = utils.resolvePath(baseLuaurcConfig);
+    if (/^[\\/]{2}/.test(expandedBase)) {
+      vscode.window.showWarningMessage(
+        `Ignoring UNC/network base .luaurc path \`${baseLuaurcConfig}\``,
+      );
+    } else if (!vscode.workspace.isTrusted && !path.isAbsolute(expandedBase)) {
+      vscode.window.showWarningMessage(
+        `Ignoring relative base .luaurc path \`${baseLuaurcConfig}\` in untrusted workspace`,
+      );
     } else {
-      vscode.window
-        .showWarningMessage(
-          `Base .luaurc file at ${baseLuaurcConfig} does not exist`,
-          "Configure Settings",
-        )
-        .then((action) => {
-          if (action === "Configure Settings") {
-            vscode.commands.executeCommand(
-              "workbench.action.openSettings",
-              "brickadia-luau.server.baseLuaurc",
-            );
-          }
-        });
+      const uri = resolveWorkspacePath(baseLuaurcConfig);
+      if (await utils.exists(uri)) {
+        addArg(`--base-luaurc=${uri.fsPath}`);
+      } else {
+        vscode.window
+          .showWarningMessage(
+            `Base .luaurc file at ${baseLuaurcConfig} does not exist`,
+            "Configure Settings",
+          )
+          .then((action) => {
+            if (action === "Configure Settings") {
+              vscode.commands.executeCommand(
+                "workbench.action.openSettings",
+                "brickadia-luau.server.baseLuaurc",
+              );
+            }
+          });
+      }
     }
   }
 
@@ -400,9 +411,7 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
     },
     initializationOptions: {
       fflags,
-    },
-    markdown: {
-      supportHtml: true,
+      workspaceTrusted: vscode.workspace.isTrusted,
     },
     errorHandler: new ClientErrorHandler(4),
     middleware: {
@@ -472,6 +481,9 @@ export async function activate(context: vscode.ExtensionContext) {
       }
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      void requestRestartLanguageServer(context);
+    }),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => {
       void requestRestartLanguageServer(context);
     }),
   );

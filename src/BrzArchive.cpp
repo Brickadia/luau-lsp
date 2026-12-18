@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <zstd.h>
 
 namespace
@@ -12,12 +13,15 @@ namespace
 constexpr uint8_t kBrzCompressionNone = 0;
 constexpr uint8_t kBrzCompressionZstd = 1;
 constexpr uint32_t kMaxIndexUncompressedSize = 64u * 1024u * 1024u;
-constexpr uint32_t kMaxBlobUncompressedSize = 64u * 1024u * 1024u;
+constexpr uint32_t kMaxBlobUncompressedSize = static_cast<uint32_t>(BrzArchive::kMaxBlobUncompressedSize);
 constexpr uint64_t kMaxTotalUncompressedSize = 4ull * 1024ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxZstdFramingOverhead = 65536ull;
 constexpr int32_t kMaxFolders = 100000;
 constexpr int32_t kMaxFiles = 100000;
 constexpr int32_t kMaxBlobs = 100000;
 constexpr int32_t kMaxFolderDepth = 256;
+constexpr size_t kMaxPathLength = 4096;
+constexpr size_t kMaxTotalPathBytes = 32u * 1024u * 1024u;
 constexpr size_t kHashSize = 32;
 
 class ByteReader
@@ -74,10 +78,23 @@ bool isValidEntryName(const std::string& name)
         return false;
     for (unsigned char c : name)
     {
-        if (c < 0x20 || c == 0x7F || c == '/')
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == ':')
             return false;
     }
     return true;
+}
+
+bool isValidCompressedSize(uint8_t algorithm, uint32_t uncompressedSize, uint32_t compressedSize)
+{
+    if (algorithm == kBrzCompressionNone)
+        return compressedSize == uncompressedSize;
+    if (algorithm == kBrzCompressionZstd)
+    {
+        const uint64_t u = static_cast<uint64_t>(uncompressedSize);
+        const uint64_t bound = u + (u >> 8) + kMaxZstdFramingOverhead;
+        return static_cast<uint64_t>(compressedSize) <= bound;
+    }
+    return false;
 }
 
 bool equalsIgnoreCaseAscii(const std::string& a, const std::string& b)
@@ -104,15 +121,71 @@ std::optional<std::vector<uint8_t>> decompressBuffer(
 
     if (algorithm == kBrzCompressionZstd)
     {
-        std::vector<uint8_t> out(expectedUncompressedSize);
+        const unsigned long long frameSize = ZSTD_getFrameContentSize(src, srcSize);
+        if (frameSize == ZSTD_CONTENTSIZE_ERROR)
+            return std::nullopt;
+        if (frameSize != ZSTD_CONTENTSIZE_UNKNOWN && frameSize != expectedUncompressedSize)
+            return std::nullopt;
+
         if (expectedUncompressedSize == 0)
         {
-            const size_t rc = ZSTD_decompress(out.data(), 0, src, srcSize);
+            uint8_t dummy = 0;
+            const size_t rc = ZSTD_decompress(&dummy, 0, src, srcSize);
             if (ZSTD_isError(rc) || rc != 0)
+                return std::nullopt;
+            return std::vector<uint8_t>{};
+        }
+
+        // Stream high-ratio payloads so spoofed headers cannot trigger large upfront allocations.
+        if (expectedUncompressedSize > std::max<size_t>(srcSize * 16, 65536))
+        {
+            struct DStreamDeleter
+            {
+                void operator()(ZSTD_DStream* s) const
+                {
+                    ZSTD_freeDStream(s);
+                }
+            };
+            std::unique_ptr<ZSTD_DStream, DStreamDeleter> dstream(ZSTD_createDStream());
+            if (!dstream || ZSTD_isError(ZSTD_initDStream(dstream.get())))
+                return std::nullopt;
+
+            std::vector<uint8_t> out;
+            out.reserve(std::min<size_t>(expectedUncompressedSize, std::max<size_t>(srcSize * 4, 65536)));
+            std::vector<uint8_t> chunk(65536);
+            ZSTD_inBuffer input{src, srcSize, 0};
+            size_t lastRc = 1;
+            while (input.pos < input.size)
+            {
+                ZSTD_outBuffer output{chunk.data(), chunk.size(), 0};
+                const size_t prevIn = input.pos;
+                lastRc = ZSTD_decompressStream(dstream.get(), &output, &input);
+                if (ZSTD_isError(lastRc))
+                    return std::nullopt;
+                if (output.pos > expectedUncompressedSize - out.size())
+                    return std::nullopt;
+                out.insert(out.end(), chunk.data(), chunk.data() + output.pos);
+                if (input.pos == prevIn && output.pos == 0)
+                    return std::nullopt;
+            }
+            while (lastRc != 0)
+            {
+                ZSTD_outBuffer output{chunk.data(), chunk.size(), 0};
+                lastRc = ZSTD_decompressStream(dstream.get(), &output, &input);
+                if (ZSTD_isError(lastRc))
+                    return std::nullopt;
+                if (output.pos > expectedUncompressedSize - out.size())
+                    return std::nullopt;
+                out.insert(out.end(), chunk.data(), chunk.data() + output.pos);
+                if (output.pos == 0 && lastRc != 0)
+                    return std::nullopt;
+            }
+            if (out.size() != expectedUncompressedSize)
                 return std::nullopt;
             return out;
         }
 
+        std::vector<uint8_t> out(expectedUncompressedSize);
         const size_t rc = ZSTD_decompress(out.data(), out.size(), src, srcSize);
         if (ZSTD_isError(rc) || rc != expectedUncompressedSize)
             return std::nullopt;
@@ -160,6 +233,8 @@ std::optional<BrzArchive> BrzArchive::open(const std::filesystem::path& archiveP
         return std::nullopt;
     if (indexCompressedSize < 0 || static_cast<uint64_t>(indexCompressedSize) > totalFileSize - kHeaderSize)
         return std::nullopt;
+    if (!isValidCompressedSize(indexCompression, static_cast<uint32_t>(indexUncompressedSize), static_cast<uint32_t>(indexCompressedSize)))
+        return std::nullopt;
 
     std::vector<uint8_t> compressedIndex(static_cast<size_t>(indexCompressedSize));
     if (indexCompressedSize > 0 &&
@@ -191,23 +266,32 @@ std::optional<BrzArchive> BrzArchive::open(const std::filesystem::path& archiveP
         folderParents[static_cast<size_t>(i)] = parentId;
     }
 
-    // Reject parent-chain cycles and excessive nesting depth.
-    std::vector<uint8_t> visitState(static_cast<size_t>(numFolders), 0);
+    // Reject parent-chain cycles and excessive nesting depth using memoized depths.
+    std::vector<int32_t> folderDepths(static_cast<size_t>(numFolders), 0);
+    std::vector<int32_t> chain;
     for (int32_t start = 0; start < numFolders; ++start)
     {
+        if (folderDepths[static_cast<size_t>(start)] > 0)
+            continue;
+        chain.clear();
         int32_t node = start;
-        int32_t steps = 0;
-        while (node != -1 && visitState[static_cast<size_t>(node)] == 0)
+        while (node != -1 && folderDepths[static_cast<size_t>(node)] == 0)
         {
-            if (++steps > kMaxFolderDepth)
+            if (static_cast<int32_t>(chain.size()) >= kMaxFolderDepth)
                 return std::nullopt;
-            visitState[static_cast<size_t>(node)] = 1;
+            folderDepths[static_cast<size_t>(node)] = -1;
+            chain.push_back(node);
             node = folderParents[static_cast<size_t>(node)];
         }
-        if (node != -1 && visitState[static_cast<size_t>(node)] == 1)
+        if (node != -1 && folderDepths[static_cast<size_t>(node)] == -1)
             return std::nullopt;
-        for (int32_t n = start; n != -1 && visitState[static_cast<size_t>(n)] == 1; n = folderParents[static_cast<size_t>(n)])
-            visitState[static_cast<size_t>(n)] = 2;
+        int32_t depth = (node != -1) ? folderDepths[static_cast<size_t>(node)] : 0;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+        {
+            if (++depth > kMaxFolderDepth)
+                return std::nullopt;
+            folderDepths[static_cast<size_t>(*it)] = depth;
+        }
     }
 
     std::vector<uint16_t> folderNameLengths(static_cast<size_t>(numFolders));
@@ -295,6 +379,8 @@ std::optional<BrzArchive> BrzArchive::open(const std::filesystem::path& archiveP
         const uint32_t cSize = static_cast<uint32_t>(sizeCompressed);
         if (cSize > totalFileSize - currentOffset)
             return std::nullopt;
+        if (!isValidCompressedSize(blobs[static_cast<size_t>(i)].compression, blobs[static_cast<size_t>(i)].sizeUncompressed, cSize))
+            return std::nullopt;
         blobs[static_cast<size_t>(i)].sizeCompressed = cSize;
         blobs[static_cast<size_t>(i)].offset = currentOffset;
         currentOffset += cSize;
@@ -307,10 +393,10 @@ std::optional<BrzArchive> BrzArchive::open(const std::filesystem::path& archiveP
     if (!reader.skip(static_cast<size_t>(numBlobs) * kHashSize))
         return std::nullopt;
 
-    // Precompute normalized relative folder paths.
+    // Precompute normalized relative folder paths within per-path and total budgets.
     std::vector<std::string> folderPaths(static_cast<size_t>(numFolders));
     std::vector<uint8_t> folderBuilt(static_cast<size_t>(numFolders), 0);
-    std::vector<int32_t> chain;
+    size_t totalPathBytes = 0;
     for (int32_t i = 0; i < numFolders; ++i)
     {
         if (folderBuilt[static_cast<size_t>(i)])
@@ -326,10 +412,17 @@ std::optional<BrzArchive> BrzArchive::open(const std::filesystem::path& archiveP
         for (auto it = chain.rbegin(); it != chain.rend(); ++it)
         {
             const size_t idx = static_cast<size_t>(*it);
+            const size_t addLen = (prefix.empty() ? 0 : 1) + folderNames[idx].size();
+            if (addLen > kMaxPathLength - prefix.size())
+                return std::nullopt;
+            const size_t nextLen = prefix.size() + addLen;
+            if (nextLen > kMaxTotalPathBytes - totalPathBytes)
+                return std::nullopt;
             if (!prefix.empty())
                 prefix += '/';
             prefix += folderNames[idx];
             folderPaths[idx] = prefix;
+            totalPathBytes += nextLen;
             folderBuilt[idx] = 1;
         }
     }
@@ -342,12 +435,22 @@ std::optional<BrzArchive> BrzArchive::open(const std::filesystem::path& archiveP
     {
         BrzFileEntry entry;
         const int32_t parentId = fileParents[static_cast<size_t>(i)];
+        const std::string& fileName = fileNames[static_cast<size_t>(i)];
+        const size_t baseLen = (parentId != -1) ? folderPaths[static_cast<size_t>(parentId)].size() : 0;
+        const size_t addLen = ((parentId != -1) ? 1 : 0) + fileName.size();
+        if (addLen > kMaxPathLength - baseLen)
+            return std::nullopt;
+        const size_t entryLen = baseLen + addLen;
+        if (entryLen > kMaxTotalPathBytes - totalPathBytes)
+            return std::nullopt;
+        totalPathBytes += entryLen;
+        entry.path.reserve(entryLen);
         if (parentId != -1)
         {
             entry.path = folderPaths[static_cast<size_t>(parentId)];
             entry.path += '/';
         }
-        entry.path += fileNames[static_cast<size_t>(i)];
+        entry.path += fileName;
         entry.blobIndex = static_cast<uint32_t>(fileBlobIndices[static_cast<size_t>(i)]);
         archive.fileEntries.push_back(std::move(entry));
     }
@@ -355,23 +458,24 @@ std::optional<BrzArchive> BrzArchive::open(const std::filesystem::path& archiveP
     return archive;
 }
 
-std::optional<std::string> BrzArchive::readFile(const std::string& relativePath) const
+std::optional<std::string> BrzArchive::readFile(const std::string& relativePath, size_t maxBytes) const
 {
     for (const BrzFileEntry& entry : fileEntries)
     {
         if (equalsIgnoreCaseAscii(entry.path, relativePath))
-            return readEntry(entry);
+            return readEntry(entry, maxBytes);
     }
     return std::nullopt;
 }
 
-std::optional<std::string> BrzArchive::readEntry(const BrzFileEntry& entry) const
+std::optional<std::string> BrzArchive::readEntry(const BrzFileEntry& entry, size_t maxBytes) const
 {
     if (entry.blobIndex >= blobEntries.size())
         return std::nullopt;
 
     const BrzBlobEntry& blob = blobEntries[entry.blobIndex];
-    if (blob.sizeUncompressed > kMaxBlobUncompressedSize)
+    const size_t limit = std::min<size_t>(maxBytes, kMaxBlobUncompressedSize);
+    if (blob.sizeUncompressed > limit)
         return std::nullopt;
 
     std::ifstream file(path, std::ios::binary);

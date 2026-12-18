@@ -160,7 +160,7 @@ std::optional<lsp::SignatureHelp> WorkspaceFolder::signatureHelp(
         typeStringOpts.functionTypeArguments = true;
         typeStringOpts.hideNamedFunctionTypeParameters = false;
         typeStringOpts.hideTableKind = opts.hideTableKind;
-        typeStringOpts.maxTypeLength = 0;
+        typeStringOpts.maxTypeLength = 16384;
         typeStringOpts.scope = scope;
 
         for (; it != Luau::end(ftv->argTypes); it++, idx++)

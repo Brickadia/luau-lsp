@@ -52,12 +52,18 @@ std::unique_ptr<Luau::RequireNode> FileRequireNode::resolvePathToNode(const std:
     else
         relativeNodeUri = basePath->resolvePath(requireString);
 
+    if (!isPathAllowedForWorkspace(&workspaceFolder->fileResolver, relativeNodeUri))
+        return nullptr;
+
     return std::make_unique<FileRequireNode>(relativeNodeUri, relativeNodeUri.isDirectory(), workspaceFolder);
 }
 
 std::vector<std::unique_ptr<Luau::RequireNode>> FileRequireNode::getChildren() const
 {
     std::vector<std::unique_ptr<Luau::RequireNode>> results;
+
+    if (!isPathAllowedForWorkspace(&workspaceFolder->fileResolver, uri))
+        return results;
 
     if (isDirectory)
     {

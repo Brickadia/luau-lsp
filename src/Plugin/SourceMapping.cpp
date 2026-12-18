@@ -56,7 +56,19 @@ TransformResult SourceMapping::fromEdits(const std::string& originalSource, cons
         return a.range.begin.column < b.range.begin.column;
     });
 
-    // Validate no overlaps
+    // Validate edit ranges are non-inverted, non-overlapping, and bounded in total output size.
+    constexpr size_t kMaxExtraTransformedBytes = 32u * 1024u * 1024u;
+    size_t totalEditBytes = 0;
+    for (const auto& edit : sortedEdits)
+    {
+        if (edit.range.end.line < edit.range.begin.line ||
+            (edit.range.end.line == edit.range.begin.line && edit.range.end.column < edit.range.begin.column))
+            throw std::runtime_error("Plugin returned inverted edit range");
+        if (edit.newText.size() > kMaxExtraTransformedBytes - totalEditBytes)
+            throw std::runtime_error("Plugin edits exceed maximum transformed size");
+        totalEditBytes += edit.newText.size();
+    }
+
     for (size_t i = 1; i < sortedEdits.size(); i++)
     {
         const auto& prev = sortedEdits[i - 1];
@@ -112,6 +124,10 @@ TransformResult SourceMapping::fromEdits(const std::string& originalSource, cons
         // Convert original positions to byte offsets (carried forward)
         size_t startOffset = positionToOffset(edit.range.begin);
         size_t endOffset = positionToOffset(edit.range.end);
+        if (startOffset < lastOffset)
+            startOffset = lastOffset;
+        if (endOffset < startOffset)
+            endOffset = startOffset;
         if (endOffset > originalSource.size())
             endOffset = originalSource.size();
 

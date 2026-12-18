@@ -694,6 +694,8 @@ lsp::InitializeResult LanguageServer::onInitialize(const lsp::InitializeParams& 
         try
         {
             InitializationOptions options = params.initializationOptions.value();
+            if (options.workspaceTrusted.has_value())
+                client->workspaceTrusted = *options.workspaceTrusted;
             if (!options.fflags.empty())
             {
                 registerFastFlags(
@@ -1094,7 +1096,7 @@ void LanguageServer::onDidChangeWatchedFiles(const lsp::DidChangeWatchedFilesPar
             {
                 auto config = client->getConfiguration(ws->rootUri);
                 auto nextTypes = resolveWorkspaceTypeFiles(
-                    ws->rootUri, client->definitionsFiles, client->contentDefinitionsFiles, client->documentationFiles, config.types);
+                    ws->rootUri, client->definitionsFiles, client->contentDefinitionsFiles, client->documentationFiles, config.types, client->workspaceTrusted);
                 if (nextTypes.definitionFiles != ws->resolvedDefinitionsFiles ||
                     nextTypes.contentDefinitionFiles != ws->resolvedContentDefinitionsFiles)
                 {
@@ -1113,7 +1115,7 @@ void LanguageServer::onDidChangeWatchedFiles(const lsp::DidChangeWatchedFilesPar
             {
                 auto config = client->getConfiguration(ws->rootUri);
                 auto nextTypes = resolveWorkspaceTypeFiles(
-                    ws->rootUri, client->definitionsFiles, client->contentDefinitionsFiles, client->documentationFiles, config.types);
+                    ws->rootUri, client->definitionsFiles, client->contentDefinitionsFiles, client->documentationFiles, config.types, client->workspaceTrusted);
                 if (nextTypes.documentationFiles != ws->resolvedDocumentationFiles)
                     addUnique(workspacesToReloadDocs, ws);
             }

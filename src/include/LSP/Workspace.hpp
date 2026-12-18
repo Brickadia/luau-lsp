@@ -89,6 +89,7 @@ public:
               FFlag::LuauSolverV2 ? Luau::SolverMode::New : Luau::SolverMode::Old, &fileResolver, &fileResolver, {/* retainFullTypeGraphs: */ true, /* forAutocomplete: */ false, /* runLintChecks: */ true}))
         , limits(Luau::TypeCheckLimits{})
     {
+        frontend.options.moduleTimeLimitSec = 5.0;
         fileResolver.client = client;
         fileResolver.rootUri = uri;
     }

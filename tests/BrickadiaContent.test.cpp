@@ -1,7 +1,12 @@
 #include "doctest.h"
 #include "Fixture.h"
 #include "LSP/BrzArchive.hpp"
+#include "LSP/DocumentationParser.hpp"
 #include "LSP/IostreamHelpers.hpp"
+#include "LSP/LuauExt.hpp"
+#include "LSP/Utils.hpp"
+#include "LuauFileUtils.hpp"
+#include "Platform/LSPPlatform.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -1803,6 +1808,516 @@ end
         end)
     )");
     CHECK(badDiags.size() >= 4);
+}
+
+TEST_CASE("security_brz_archive_hardening")
+{
+    TempDir tempDir("brz_security");
+
+    auto writeRawBrz = [](const std::filesystem::path& path, const std::vector<uint8_t>& indexBytes, const std::vector<uint8_t>& blobBytes)
+    {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        const char magic[4] = {'B', 'R', 'Z', '\0'};
+        const uint8_t comp = 0;
+        const int32_t sz = static_cast<int32_t>(indexBytes.size());
+        const uint8_t zeroHash[32] = {};
+        out.write(magic, 4);
+        out.write(reinterpret_cast<const char*>(&comp), 1);
+        out.write(reinterpret_cast<const char*>(&sz), 4);
+        out.write(reinterpret_cast<const char*>(&sz), 4);
+        out.write(reinterpret_cast<const char*>(zeroHash), 32);
+        out.write(reinterpret_cast<const char*>(indexBytes.data()), static_cast<std::streamsize>(indexBytes.size()));
+        if (!blobBytes.empty())
+            out.write(reinterpret_cast<const char*>(blobBytes.data()), static_cast<std::streamsize>(blobBytes.size()));
+    };
+
+    auto appendLe = [](std::vector<uint8_t>& buf, auto val)
+    {
+        const size_t off = buf.size();
+        buf.resize(off + sizeof(val));
+        std::memcpy(buf.data() + off, &val, sizeof(val));
+    };
+
+    // 1. Folder depth bypass: folderParents[i] = i - 1 for 300 folders (> kMaxFolderDepth = 256).
+    {
+        std::vector<uint8_t> idx;
+        const int32_t numFolders = 300;
+        appendLe(idx, numFolders);
+        appendLe(idx, int32_t{0});
+        appendLe(idx, int32_t{0});
+        for (int32_t i = 0; i < numFolders; ++i)
+            appendLe(idx, i - 1);
+        for (int32_t i = 0; i < numFolders; ++i)
+            appendLe(idx, uint16_t{1});
+        for (int32_t i = 0; i < numFolders; ++i)
+            idx.push_back('a');
+        const auto p = std::filesystem::path(tempDir.path()) / "deep.brz";
+        writeRawBrz(p, idx, {});
+        CHECK(!BrzArchive::open(p).has_value());
+    }
+
+    // 2. Long path (> 4096 bytes) rejected even at shallow depth.
+    {
+        std::vector<uint8_t> idx;
+        const int32_t numFolders = 6;
+        appendLe(idx, numFolders);
+        appendLe(idx, int32_t{0});
+        appendLe(idx, int32_t{0});
+        for (int32_t i = 0; i < numFolders; ++i)
+            appendLe(idx, i - 1);
+        for (int32_t i = 0; i < numFolders; ++i)
+            appendLe(idx, uint16_t{900});
+        for (int32_t i = 0; i < numFolders * 900; ++i)
+            idx.push_back('x');
+        const auto p = std::filesystem::path(tempDir.path()) / "longpath.brz";
+        writeRawBrz(p, idx, {});
+        CHECK(!BrzArchive::open(p).has_value());
+    }
+
+    // 3. Invalid characters ('\\' and ':') in entry names rejected.
+    {
+        const auto p1 = std::filesystem::path(tempDir.path()) / "backslash.brz";
+        writeUncompressedBrz(p1, {{"define/a\\b.luau", ""}});
+        CHECK(!BrzArchive::open(p1).has_value());
+
+        const auto p2 = std::filesystem::path(tempDir.path()) / "colon.brz";
+        writeUncompressedBrz(p2, {{"define/c:evil.luau", ""}});
+        CHECK(!BrzArchive::open(p2).has_value());
+    }
+
+    // 4. Uncompressed blob with mismatched sizeCompressed rejected; readFile respects maxBytes.
+    {
+        const auto pOk = std::filesystem::path(tempDir.path()) / "ok.brz";
+        writeUncompressedBrz(pOk, {{"bundle.json", R"({"modId":"ok"})"}});
+        auto ok = BrzArchive::open(pOk);
+        REQUIRE(ok.has_value());
+        CHECK(ok->readFile("bundle.json", 1024).has_value());
+        CHECK(!ok->readFile("bundle.json", 4).has_value());
+    }
+}
+
+TEST_CASE("security_manifest_and_search_dir_hardening")
+{
+    const std::string runtimeDefs = R"(
+        declare extern type Asset with end
+        declare extern type ItemType extends Asset with end
+        declare Content: {
+            read Item: { Get: (id: string) -> ItemType?, All: () -> {ItemType} },
+        }
+    )";
+    BrickadiaContentFixture f("", ".types", runtimeDefs);
+
+    f.tempDir.write_child("Packages/base/bundle.json", R"({"modId":"base","dependencies":[]})");
+    f.tempDir.write_child("Packages/base/define/items.luau", R"(
+        Content.Item.Define("base:safe_item", {})
+    )");
+    // Malicious dependency entries (UNC path, traversal) must be ignored while valid deps still resolve.
+    f.tempDir.write_child("Packages/mymod/bundle.json", R"({
+        "modId": "mymod",
+        "dependencies": [
+            {"modId": "\\\\127.0.0.1\\share\\evil"},
+            {"modId": "../../outside"},
+            {"modId": "base"}
+        ]
+    })");
+    // Deeply nested JSON bomb in another package must be rejected cleanly.
+    std::string deepJson(100, '[');
+    deepJson.append(100, ']');
+    f.tempDir.write_child("Packages/bomb/bundle.json", deepJson);
+
+    // Workspace ContentIndex with UNC / escaping packageSearchDirs must ignore escaping entries.
+    f.tempDir.write_child(".types/BrickadiaContentIndex.json", R"({
+        "packageSearchDirs": [
+            "\\\\127.0.0.1\\share",
+            "../../../../outside_escape",
+            "../Packages"
+        ]
+    })");
+
+    auto diags = f.diagnostics("Packages/mymod/server/test.luau", R"(
+        --!strict
+        local _ = Content.Item.Get("base:safe_item")
+    )");
+    CHECK(diags.empty());
+}
+
+TEST_CASE("security_overlay_same_fallback_type_injection_and_deep_chains")
+{
+    // 1. 30 registries sharing the exact same fallbackType must not cause UB or exponential blowup.
+    {
+        std::string defs = R"(
+            declare extern type SharedAsset with
+                read id: string
+            end
+            declare Content: {
+        )";
+        for (int i = 0; i < 30; ++i)
+        {
+            defs += "\tread Reg" + std::to_string(i) + ": { read Get: (id: string) -> SharedAsset?, read All: () -> {SharedAsset} },\n";
+        }
+        // Quoted property key injection attempt in Content.
+        defs += "\t[\"Bad\\nend\\ndeclare Evil: any\"]: { read Get: (id: string) -> SharedAsset?, read All: () -> {SharedAsset} },\n";
+        defs += "}\n";
+
+        BrickadiaContentFixture f("", ".types", defs);
+        f.tempDir.write_child("mymod/bundle.json", R"({"modId":"mymod","dependencies":[]})");
+        f.tempDir.write_child("mymod/define/items.luau", R"(
+            Content.Reg0.Define("mymod:a", { fields = { { name = "x", type = "number" } } })
+            Content.Reg1.Define("mymod:b", { fields = { { name = "y", type = "number" } } })
+        )");
+
+        const std::string overlay = f.workspace->brickadiaContent.buildRuntimeOverlayDefinitions();
+        CHECK(!overlay.empty());
+        CHECK(overlay.find("declare Evil") == std::string::npos);
+        CHECK(overlay.find("Reg0Registry") != std::string::npos);
+    }
+
+    // 2. Deep Derive and Struct chains (600 deep) must not overflow the stack.
+    {
+        const std::string compDefs = R"(
+            declare extern type Asset with end
+            declare extern type Brick with end
+            export type InputPort<T> = {}
+            export type OutputPort<T> = {}
+            declare extern type ScriptComponent with end
+            declare extern type ComponentType extends Asset with end
+            declare Content: {
+                read Component: { Get: (id: string) -> ComponentType?, All: () -> {ComponentType} },
+            }
+        )";
+        BrickadiaContentFixture f("", ".types", compDefs);
+        f.tempDir.write_child("mymod/bundle.json", R"({"modId":"mymod","dependencies":[]})");
+        std::string src;
+        src += "Content.Struct.Define(\"mymod:s0\", { fields = { { name = \"v\", type = \"number\" } } })\n";
+        src += "Content.Component.Define(\"mymod:c0\", { fields = { { name = \"v\", type = \"number\" } } })\n";
+        for (int i = 1; i < 600; ++i)
+        {
+            src += "Content.Struct.Define(\"mymod:s" + std::to_string(i) + "\", { fields = { { name = \"next\", type = \"mymod:s" +
+                   std::to_string(i - 1) + "\" } } })\n";
+            src += "Content.Component.Derive(\"mymod:c" + std::to_string(i - 1) + "\", \"mymod:c" + std::to_string(i) + "\", {})\n";
+        }
+        f.tempDir.write_child("mymod/define/deep.luau", src);
+
+        const std::string overlay = f.workspace->brickadiaContent.buildRuntimeOverlayDefinitions();
+        CHECK(!overlay.empty());
+        CHECK(overlay.find("export type S599") != std::string::npos);
+    }
+}
+
+TEST_CASE("security_workspace_trust_and_config_luau")
+{
+    // 1. Untrusted workspace skips .config.luau, skips workspace type auto-discovery, and blocks out-of-workspace require.
+    {
+        BrickadiaContentFixture f;
+        f.client->workspaceTrusted = false;
+        f.workspace->brickadiaContent.setWorkspaceTrusted(false);
+
+        ClientTypesConfiguration cfgTypes;
+        cfgTypes.definitionFiles["@local"] = "relative.d.luau";
+        auto resolved = resolveWorkspaceTypeFiles(f.workspace->rootUri, {}, {}, {}, cfgTypes, /* workspaceTrusted= */ false);
+        CHECK(resolved.definitionFiles.empty());
+        CHECK(resolved.contentDefinitionFiles.empty());
+        CHECK(resolved.documentationFiles.empty());
+
+        // .config.luau with infinite loop is skipped when untrusted.
+        f.tempDir.write_child(".config.luau", "while true do end");
+        auto cfg = f.workspace->fileResolver.readConfigRec(f.workspace->rootUri, f.workspace->limits);
+        CHECK(cfg.aliases.empty());
+
+        // Out-of-workspace path and UNC paths are denied.
+        Uri outside = f.workspace->rootUri.parent()->resolvePath("outside_secret.luau");
+        CHECK(!isPathAllowedForWorkspace(&f.workspace->fileResolver, outside));
+        Uri unc = Uri::parse("file://127.0.0.1/share/evil.luau");
+        CHECK(!isPathAllowedForWorkspace(&f.workspace->fileResolver, unc));
+    }
+
+    // 2. Trusted .config.luau parses normal config and times out on infinite loops.
+    {
+        BrickadiaContentFixture f;
+        f.tempDir.write_child(".config.luau", R"(
+            return { luau = { languageMode = "strict" } }
+        )");
+        auto cfg = f.workspace->fileResolver.readConfigRec(f.workspace->rootUri, f.workspace->limits);
+        CHECK(cfg.mode == Luau::Mode::Strict);
+
+        BrickadiaContentFixture fLoop;
+        fLoop.tempDir.write_child(".config.luau", "while true do end");
+        auto loopCfg = fLoop.workspace->fileResolver.readConfigRec(fLoop.workspace->rootUri, fLoop.workspace->limits);
+        CHECK(loopCfg.aliases.empty());
+    }
+}
+
+TEST_CASE("security_markdown_docs_metadata_and_path_keys")
+{
+    // 1. CommonMark fence and inline code escaping.
+    CHECK(codeBlock("luau", "local x = 1") == "```luau\nlocal x = 1\n```");
+    CHECK(codeBlock("luau", "```evil```") == "````luau\n```evil```\n````");
+    CHECK(inlineCode("base:sword") == "`base:sword`");
+    CHECK(inlineCode("a`b") == "``a`b``");
+    CHECK(inlineCode("`a`") == "`` `a` ``");
+    CHECK(inlineCode("a\nb") == "`a b`");
+
+    // 2. Cyclic OverloadedFunctionDocumentation terminates cleanly without stack overflow.
+    {
+        Luau::DocumentationDatabase db;
+        Luau::DenseHashMap<std::string, Luau::DocumentationSymbol> oA{};
+        oA["() -> ()"] = "symB";
+        Luau::DenseHashMap<std::string, Luau::DocumentationSymbol> oB{};
+        oB["() -> ()"] = "symA";
+        db["symA"] = Luau::OverloadedFunctionDocumentation{oA};
+        db["symB"] = Luau::OverloadedFunctionDocumentation{oB};
+        auto res = printDocumentation(db, "symA");
+        CHECK(res.has_value());
+    }
+
+    // 3. learn_more_link rejects non-HTTP schemes and markdown breakout characters.
+    {
+        Luau::DocumentationDatabase db;
+        db["evilCmd"] = Luau::BasicDocumentation{"desc", "command:workbench.action.terminal.new", ""};
+        db["evilBreak"] = Luau::BasicDocumentation{"desc", "https://example.com) [click](command:foo", ""};
+        db["good"] = Luau::BasicDocumentation{"desc", "https://docs.brickadia.com/api", ""};
+
+        auto cmdDoc = printDocumentation(db, "evilCmd");
+        REQUIRE(cmdDoc.has_value());
+        CHECK(cmdDoc->find("command:") == std::string::npos);
+
+        auto breakDoc = printDocumentation(db, "evilBreak");
+        REQUIRE(breakDoc.has_value());
+        CHECK(breakDoc->find("Learn More") == std::string::npos);
+
+        auto goodDoc = printDocumentation(db, "good");
+        REQUIRE(goodDoc.has_value());
+        CHECK(goodDoc->find("[Learn More](https://docs.brickadia.com/api)") != std::string::npos);
+    }
+
+    // 4. Malformed and deeply nested definition metadata return nullopt instead of throwing or overflowing the stack.
+    CHECK(!types::parseDefinitionsFileMetadata("--#METADATA#{broken json").has_value());
+    {
+        std::string deepMeta = "--#METADATA#";
+        deepMeta.append(2000, '[');
+        deepMeta.append(2000, ']');
+        CHECK(!types::parseDefinitionsFileMetadata(deepMeta).has_value());
+    }
+
+    // 5. Windows drive root normalization preserves trailing slash.
+#ifdef _WIN32
+    CHECK(BrickadiaContentIndex::normalizePathKey(std::filesystem::path("C:/")) == "c:/");
+    CHECK(BrickadiaContentIndex::normalizePathKey(std::filesystem::path("C:/foo/")) == "c:/foo");
+#endif
+}
+
+TEST_CASE("security_final_review_hardening")
+{
+    // 1. .config.luau handles error({}), cyclic tables, print(), and OOM safely without crashing.
+    {
+        BrickadiaContentFixture f1;
+        f1.tempDir.write_child(".config.luau", "error({})");
+        auto c1 = f1.workspace->fileResolver.readConfigRec(f1.workspace->rootUri, f1.workspace->limits);
+        CHECK(c1.aliases.empty());
+
+        BrickadiaContentFixture f2;
+        f2.tempDir.write_child(".config.luau", "local t = {}; t.a = t; return { luau = t }");
+        auto c2 = f2.workspace->fileResolver.readConfigRec(f2.workspace->rootUri, f2.workspace->limits);
+        CHECK(c2.aliases.empty());
+
+        BrickadiaContentFixture f3;
+        f3.tempDir.write_child(".config.luau", "local t = {}; for i = 1, 200 do t[i] = buffer.create(1024 * 1024) end; return {}");
+        auto c3 = f3.workspace->fileResolver.readConfigRec(f3.workspace->rootUri, f3.workspace->limits);
+        CHECK(c3.aliases.empty());
+
+        BrickadiaContentFixture f4;
+        f4.tempDir.write_child(".config.luau", "return { luau = { languageMode = \"\\255\" } }");
+        auto c4 = f4.workspace->fileResolver.readConfigRec(f4.workspace->rootUri, f4.workspace->limits);
+        CHECK(c4.aliases.empty());
+    }
+
+    // 2. UNC paths (including mixed-slash \/ and /\) in workspace type settings are rejected even in trusted workspaces.
+    {
+        BrickadiaContentFixture f;
+        ClientTypesConfiguration cfgTypes;
+        cfgTypes.definitionFiles["@unc"] = R"(\\127.0.0.1\share\evil.d.luau)";
+        cfgTypes.definitionFiles["@mixed"] = R"(\/127.0.0.1\share\evil.d.luau)";
+        cfgTypes.documentationFiles.push_back(R"(\\127.0.0.1\share\docs.json)");
+        cfgTypes.documentationFiles.push_back(R"(/\127.0.0.1\share\docs.json)");
+        auto resolved = resolveWorkspaceTypeFiles(f.workspace->rootUri, {}, {}, {}, cfgTypes, /* workspaceTrusted= */ true);
+        CHECK(resolved.definitionFiles.count("@unc") == 0);
+        CHECK(resolved.definitionFiles.count("@mixed") == 0);
+        for (const auto& doc : resolved.documentationFiles)
+            CHECK(!Luau::FileUtils::isUncOrDevicePath(doc));
+    }
+
+    // 3. Wire port colliding with ComponentType hook/member and bare generic alias field do not break runtime overlay.
+    {
+        const std::string defs = R"(
+            export type Notification<E> = { Observe: (self: Notification<E>, fn: (ev: E) -> ()) -> () }
+            export type InputPort<T> = {}
+            export type OutputPort<T> = {}
+            export type ComponentDamageEvent<T = ScriptComponent> = { read component: T }
+            declare extern type Asset with end
+            declare extern type Brick with end
+            declare extern type ScriptComponent with end
+            declare extern type ComponentType extends Asset with end
+            declare ComponentType: {
+                read Damage: Notification<ComponentDamageEvent>,
+            }
+            declare Content: {
+                read Component: { Get: (id: string) -> ComponentType?, All: () -> {ComponentType} },
+            }
+        )";
+        BrickadiaContentFixture f("mymod", ".types", defs);
+        f.tempDir.write_child("mymod/bundle.json", R"({"modId":"mymod","dependencies":[]})");
+        f.openDoc("mymod/define/turret.luau", R"(
+            Content.Component.Define("mymod:turret", {
+                fields = {
+                    { name = "Damage", type = "number", wire = "input" },
+                    { name = "Attach", type = "boolean", wire = "output" },
+                    { name = "port", type = "InputPort" },
+                    { name = "assetRef", type = "AssetId" },
+                    { name = "ammo", type = "integer" },
+                },
+            })
+        )");
+        auto diags = f.diagnostics("mymod/server/test.luau", R"(
+            --!strict
+            local Turret = assert(Content.Component.Get("mymod:turret"))
+            Turret.Damage:Observe(function(ev)
+                local _ammo: integer = ev.component.ammo
+                local _ = _ammo
+            end)
+        )");
+        CHECK(diags.empty());
+    }
+
+    // 4. Saved/Mods workspace with .types/BrickadiaContentIndex.json pointing to external local packageSearchDirs works.
+    {
+        const std::string defs = R"(
+            declare extern type Asset with end
+            declare extern type ItemType extends Asset with end
+            declare Content: {
+                read Item: { Get: (id: string) -> ItemType?, All: () -> {ItemType} },
+            }
+        )";
+        BrickadiaContentFixture f("Saved/Mods", "Saved/Mods/.types", defs);
+        f.tempDir.write_child("Content/Packages/base/bundle.json", R"({"modId":"base","dependencies":[]})");
+        f.tempDir.write_child("Content/Packages/base/define/items.luau", R"(
+            Content.Item.Define("base:hammer", {})
+        )");
+        f.tempDir.write_child("Saved/Mods/mymod/bundle.json", R"({"modId":"mymod","dependencies":[{"modId":"base"}]})");
+        f.tempDir.write_child("Saved/Mods/.types/BrickadiaContentIndex.json", R"({
+            "packageSearchDirs": ["../../../Content/Packages"]
+        })");
+        auto diags = f.diagnostics("Saved/Mods/mymod/server/test.luau", R"(
+            --!strict
+            local _ = Content.Item.Get("base:hammer")
+        )");
+        CHECK(diags.empty());
+    }
+
+    // 5. Non-CP1252 Unicode filenames inside a package directory do not throw on Windows.
+    {
+        const std::string defs = R"(
+            declare extern type Asset with end
+            declare extern type Brick with end
+            export type InputPort<T> = {}
+            export type OutputPort<T> = {}
+            declare extern type ScriptComponent with end
+            declare extern type ComponentType extends Asset with end
+            declare Content: {
+                read Component: { Get: (id: string) -> ComponentType?, All: () -> {ComponentType} },
+            }
+        )";
+        BrickadiaContentFixture f("mymod", ".types", defs);
+        f.tempDir.write_child("mymod/bundle.json", R"({"modId":"mymod","dependencies":[]})");
+        f.tempDir.write_child("mymod/define/good.luau", R"(
+            Content.Component.Define("mymod:unicode_safe", { fields = { { name = "v", type = "number" } } })
+        )");
+        // Create a file with a non-CP1252 Japanese name in define/.
+        const std::filesystem::path jpFile = std::filesystem::path(f.tempDir.path()) / "mymod" / "define" / u8"\u30c6\u30b9\u30c8.txt";
+        std::ofstream(jpFile) << "hi";
+        const std::string overlay = f.workspace->brickadiaContent.buildRuntimeOverlayDefinitions();
+        CHECK(overlay.find("UnicodeSafe") != std::string::npos);
+    }
+}
+
+TEST_CASE("review_fix_regressions")
+{
+    const std::string compDefs = R"(
+        declare extern type Asset with end
+        declare extern type Brick with end
+        export type InputPort<T> = {}
+        export type OutputPort<T> = {}
+        declare extern type ScriptComponent with end
+        declare extern type ComponentType extends Asset with end
+        declare Content: {
+            read Component: { Get: (id: string) -> ComponentType?, All: () -> {ComponentType} },
+        }
+    )";
+
+    // RF1: Runtime-only definitions (without BrickadiaContent.d.luau) report hasDefinitions() == true.
+    {
+        Fixture f;
+        f.loadDefinition("@runtime", R"(
+            declare extern type ChatCommandType with
+                read name: string
+            end
+            declare Content: {
+                read ChatCommand: {
+                    read Get: (id: string) -> ChatCommandType?,
+                    read All: () -> {ChatCommandType},
+                },
+            }
+        )");
+        CHECK(f.workspace.brickadiaContent.hasDefinitions());
+    }
+
+    // RF5: Open base/define file must not overwrite a dependent mod's disk override in overlay.
+    {
+        BrickadiaContentFixture f("", ".types", compDefs);
+        f.tempDir.write_child("Packages/base/bundle.json", R"({"modId":"base","dependencies":[]})");
+        const std::string baseDefinePath = f.tempDir.write_child("Packages/base/define/comp.luau", R"(
+            Content.Component.Define("base:shared", {
+                fields = { { name = "fromBase", type = "number" } },
+            })
+        )");
+        f.tempDir.write_child("Packages/mymod/bundle.json", R"({"modId":"mymod","dependencies":[{"modId":"base"}]})");
+        f.tempDir.write_child("Packages/mymod/define/comp.luau", R"(
+            Content.Component.Define("base:shared", {
+                fields = { { name = "fromMod", type = "string" } },
+            })
+        )");
+
+        // Open base/define/comp.luau in memory with an edited field.
+        f.workspace->brickadiaContent.updateDocument(Uri::file(baseDefinePath), R"(
+            Content.Component.Define("base:shared", {
+                fields = { { name = "fromOpenBase", type = "boolean" } },
+            })
+        )");
+
+        const std::string overlay = f.workspace->brickadiaContent.buildRuntimeOverlayDefinitions();
+        CHECK(overlay.find("fromMod: string") != std::string::npos);
+        CHECK(overlay.find("fromOpenBase") == std::string::npos);
+    }
+
+    // RF7: Deleting a folder inside define/ evicts cached definitions under that folder.
+    {
+        BrickadiaContentFixture f("", ".types", compDefs);
+        f.tempDir.write_child("mymod/bundle.json", R"({"modId":"mymod","dependencies":[]})");
+        const std::string subFile = f.tempDir.write_child("mymod/define/sub/comp.luau", R"(
+            Content.Component.Define("mymod:folder_comp", {
+                fields = { { name = "x", type = "number" } },
+            })
+        )");
+        const std::string overlayBefore = f.workspace->brickadiaContent.buildRuntimeOverlayDefinitions();
+        CHECK(overlayBefore.find("FolderComp") != std::string::npos);
+
+        const std::filesystem::path subDir = std::filesystem::path(subFile).parent_path();
+        const bool changed = f.workspace->brickadiaContent.onDidChangeWatchedFile(
+            lsp::FileEvent{Uri::file(subDir.string()), lsp::FileChangeType::Deleted});
+        CHECK(changed);
+        const std::string overlayAfter = f.workspace->brickadiaContent.buildRuntimeOverlayDefinitions();
+        CHECK(overlayAfter.find("FolderComp") == std::string::npos);
+    }
 }
 
 TEST_SUITE_END();

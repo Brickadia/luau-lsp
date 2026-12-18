@@ -658,10 +658,13 @@ bool Uri::isAncestorOf(const Uri& other) const
     auto parentLower = toLower(normalizedParent);
     auto childLower = toLower(normalizedChild);
     // Ensure separator boundary: parent path must be followed by '/' or be an exact match
-    return Luau::startsWith(childLower, parentLower) && (childLower.size() == parentLower.size() || childLower[parentLower.size()] == '/');
+    return Luau::startsWith(childLower, parentLower) &&
+           (childLower.size() == parentLower.size() || (!parentLower.empty() && parentLower.back() == '/') ||
+               childLower[parentLower.size()] == '/');
 #else
     return Luau::startsWith(normalizedChild, normalizedParent) &&
-           (normalizedChild.size() == normalizedParent.size() || normalizedChild[normalizedParent.size()] == '/');
+           (normalizedChild.size() == normalizedParent.size() || (!normalizedParent.empty() && normalizedParent.back() == '/') ||
+               normalizedChild[normalizedParent.size()] == '/');
 #endif
 }
 

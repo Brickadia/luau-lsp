@@ -10,6 +10,7 @@
 
 std::optional<std::string> getParentPath(const std::string& path);
 std::string codeBlock(const std::string& language, const std::string& code);
+std::string inlineCode(std::string_view code);
 std::optional<std::string> getHomeDirectory();
 std::string resolvePath(const std::string& path);
 void trim_start(std::string& str);

@@ -23,7 +23,57 @@ std::optional<std::string> getParentPath(const std::string& path)
 
 std::string codeBlock(const std::string& language, const std::string& code)
 {
-    return "```" + language + "\n" + code + "\n" + "```";
+    size_t maxBackticks = 0;
+    size_t curBackticks = 0;
+    for (char ch : code)
+    {
+        if (ch == '`')
+        {
+            if (++curBackticks > maxBackticks)
+                maxBackticks = curBackticks;
+        }
+        else
+        {
+            curBackticks = 0;
+        }
+    }
+    const std::string fence(std::max<size_t>(3, maxBackticks + 1), '`');
+    return fence + language + "\n" + code + "\n" + fence;
+}
+
+std::string inlineCode(std::string_view code)
+{
+    std::string sanitized;
+    sanitized.reserve(code.size());
+    size_t maxBackticks = 0;
+    size_t curBackticks = 0;
+    for (char ch : code)
+    {
+        if (ch == '\r' || ch == '\n')
+        {
+            sanitized.push_back(' ');
+            curBackticks = 0;
+        }
+        else
+        {
+            sanitized.push_back(ch);
+            if (ch == '`')
+            {
+                if (++curBackticks > maxBackticks)
+                    maxBackticks = curBackticks;
+            }
+            else
+            {
+                curBackticks = 0;
+            }
+        }
+    }
+    const std::string fence(maxBackticks + 1, '`');
+    const bool needsPad = !sanitized.empty() &&
+        (sanitized.front() == '`' || sanitized.back() == '`' || (sanitized.front() == ' ' && sanitized.back() == ' '));
+    if (needsPad)
+        return fence + " " + sanitized + " " + fence;
+    return fence + sanitized + fence;
 }
 
 std::optional<std::string> getHomeDirectory()

@@ -1,9 +1,14 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <unordered_map>
 #include <iostream>
 #include "Luau/Ast.h"
+#include "Luau/Compiler.h"
 #include "Luau/LuauConfig.h"
+#include "LSP/Utils.hpp"
 #include "LSP/WorkspaceFileResolver.hpp"
 
 #include "Luau/TimeTrace.h"
@@ -14,11 +19,16 @@
 #include "Plugin/SourceMapping.hpp"
 
 #include "lua.h"
+#include "lualib.h"
+#include "nlohmann/json.hpp"
 
 struct LuauConfigInterruptInfo
 {
-    Luau::TypeCheckLimits limits;
+    double deadline = 0.0;
+    std::shared_ptr<Luau::FrontendCancellationToken> cancellationToken;
     std::string module;
+    bool timedOut = false;
+    bool cancelled = false;
 };
 
 Luau::ModuleName WorkspaceFileResolver::getModuleName(const Uri& name) const
@@ -223,31 +233,281 @@ std::optional<std::string> WorkspaceFileResolver::parseConfig(const Uri& configP
     return Luau::parseConfig(contents, result, opts);
 }
 
+struct LuauConfigMemoryAllocator
+{
+    size_t bytesUsed = 0;
+    size_t maxBytes = 16u * 1024u * 1024u;
+
+    static void* allocate(void* ud, void* ptr, size_t osize, size_t nsize)
+    {
+        auto* allocator = static_cast<LuauConfigMemoryAllocator*>(ud);
+        const size_t oldSize = ptr ? osize : 0;
+
+        if (nsize == 0)
+        {
+            if (oldSize <= allocator->bytesUsed)
+                allocator->bytesUsed -= oldSize;
+            else
+                allocator->bytesUsed = 0;
+            std::free(ptr);
+            return nullptr;
+        }
+
+        if (oldSize > allocator->bytesUsed)
+            return nullptr;
+
+        const size_t afterFree = allocator->bytesUsed - oldSize;
+        if (nsize > allocator->maxBytes || afterFree > allocator->maxBytes - nsize)
+            return nullptr;
+
+        void* newPtr = std::realloc(ptr, nsize);
+        if (!newPtr)
+            return nullptr;
+
+        allocator->bytesUsed = afterFree + nsize;
+        return newPtr;
+    }
+};
+
 std::optional<std::string> WorkspaceFileResolver::parseLuauConfig(
     const Uri& configPath, const std::string& contents, Luau::Config& result, const Luau::TypeCheckLimits& limits)
 {
     LUAU_ASSERT(configPath.parent());
 
-    Luau::ConfigOptions::AliasOptions aliasOpts;
-    aliasOpts.configLocation = configPath.parent()->fsPath();
-    aliasOpts.overwriteAliases = true;
+    constexpr double kLuauConfigTimeoutSec = 1.5;
+    double deadline = Luau::TimeTrace::getClock() + kLuauConfigTimeoutSec;
+    if (limits.finishTime && *limits.finishTime < deadline)
+        deadline = *limits.finishTime;
 
-    Luau::InterruptCallbacks callbacks;
-    LuauConfigInterruptInfo info{limits, configPath.fsPath()};
-    callbacks.initCallback = [&info](lua_State* L)
+    LuauConfigMemoryAllocator allocator;
+    std::unique_ptr<lua_State, void (*)(lua_State*)> state{lua_newstate(LuauConfigMemoryAllocator::allocate, &allocator), lua_close};
+    lua_State* L = state.get();
+    if (!L)
+        return "Failed to allocate Luau configuration VM";
+
+    luaL_openlibs(L);
+    // Replace print before luaL_sandbox and luau_load so even LOP_GETIMPORT caches the no-op.
+    lua_pushcfunction(
+        L,
+        [](lua_State*) -> int
+        {
+            return 0;
+        },
+        "print");
+    lua_setglobal(L, "print");
+    luaL_sandbox(L);
+
+    Luau::CompileOptions compileOpts;
+    std::string bytecode = Luau::compile(contents, compileOpts);
+    if (luau_load(L, "=.config.luau", bytecode.data(), bytecode.size(), 0) != 0)
     {
-        lua_setthreaddata(L, &info);
-    };
-    callbacks.interruptCallback = [](lua_State* L, int gc)
+        const char* err = lua_isstring(L, -1) ? lua_tostring(L, -1) : "Failed to load .config.luau";
+        return std::string(err ? err : "Failed to load .config.luau");
+    }
+
+    LuauConfigInterruptInfo info{deadline, limits.cancellationToken, configPath.fsPath(), false, false};
+    lua_setthreaddata(L, &info);
+    lua_callbacks(L)->interrupt = [](lua_State* statePtr, int gc)
     {
-        auto* info = static_cast<LuauConfigInterruptInfo*>(lua_getthreaddata(L));
-        if (info->limits.finishTime && Luau::TimeTrace::getClock() > *info->limits.finishTime)
-            throw Luau::TimeLimitError{info->module};
-        if (info->limits.cancellationToken && info->limits.cancellationToken->requested())
-            throw Luau::UserCancelError{info->module};
+        if (gc >= 0)
+            return;
+        auto* interruptInfo = static_cast<LuauConfigInterruptInfo*>(lua_getthreaddata(statePtr));
+        if (!interruptInfo)
+            return;
+        if (Luau::TimeTrace::getClock() > interruptInfo->deadline)
+        {
+            interruptInfo->timedOut = true;
+            lua_break(statePtr);
+            return;
+        }
+        if (interruptInfo->cancellationToken && interruptInfo->cancellationToken->requested())
+        {
+            interruptInfo->cancelled = true;
+            lua_break(statePtr);
+        }
     };
 
-    return Luau::extractLuauConfig(contents, result, aliasOpts, std::move(callbacks));
+    const int status = lua_resume(L, nullptr, 0);
+    if (info.timedOut)
+        return "Luau configuration timed out";
+    if (info.cancelled)
+        throw Luau::UserCancelError{info.module};
+    if (status == LUA_BREAK || status == LUA_YIELD)
+        return "configuration execution cannot yield";
+    if (status != LUA_OK)
+    {
+        const char* err = lua_isstring(L, -1) ? lua_tostring(L, -1) : "configuration execution failed";
+        return std::string(err ? err : "configuration execution failed");
+    }
+
+    if (lua_gettop(L) < 1 || lua_type(L, -1) != LUA_TTABLE)
+        return "configuration did not return a table";
+
+    // Locate the "luau" sub-table via raw iteration (no metamethods, bounded depth/entries).
+    constexpr size_t kMaxConfigEntries = 2048;
+    bool foundLuau = false;
+    if (!lua_checkstack(L, 8))
+        return "configuration stack overflow";
+
+    lua_pushnil(L);
+    size_t rootCount = 0;
+    while (lua_next(L, -2) != 0)
+    {
+        if (++rootCount > kMaxConfigEntries)
+            return "configuration table has too many entries";
+
+        if (lua_type(L, -2) == LUA_TSTRING)
+        {
+            size_t kLen = 0;
+            const char* kStr = lua_tolstring(L, -2, &kLen);
+            if (kStr && toLower(std::string(kStr, kLen)) == "luau")
+            {
+                if (lua_type(L, -1) != LUA_TTABLE)
+                    return "configuration value for key \"luau\" must be a table";
+                foundLuau = true;
+                // Keep luau table on top of stack; remove key below it.
+                lua_remove(L, -2);
+                break;
+            }
+        }
+        lua_pop(L, 1);
+    }
+
+    if (!foundLuau)
+        return std::nullopt;
+
+    nlohmann::json jsonObj = nlohmann::json::object();
+    lua_pushnil(L);
+    size_t luauCount = 0;
+    while (lua_next(L, -2) != 0)
+    {
+        if (++luauCount > kMaxConfigEntries)
+            return "configuration \"luau\" table has too many entries";
+
+        if (lua_type(L, -2) != LUA_TSTRING)
+            return "configuration keys in \"luau\" table must be strings";
+
+        size_t kLen = 0;
+        const char* kStr = lua_tolstring(L, -2, &kLen);
+        const std::string key = toLower(std::string(kStr ? kStr : "", kLen));
+
+        if (key == "languagemode")
+        {
+            if (lua_type(L, -1) != LUA_TSTRING)
+                return "configuration value for key \"languagemode\" must be a string";
+            size_t vLen = 0;
+            const char* vStr = lua_tolstring(L, -1, &vLen);
+            jsonObj["languageMode"] = std::string(vStr ? vStr : "", vLen);
+        }
+        else if (key == "linterrors")
+        {
+            if (lua_type(L, -1) != LUA_TBOOLEAN)
+                return "configuration value for key \"linterrors\" must be a boolean";
+            jsonObj["lintErrors"] = lua_toboolean(L, -1) != 0;
+        }
+        else if (key == "typeerrors")
+        {
+            if (lua_type(L, -1) != LUA_TBOOLEAN)
+                return "configuration value for key \"typeerrors\" must be a boolean";
+            jsonObj["typeErrors"] = lua_toboolean(L, -1) != 0;
+        }
+        else if (key == "lint")
+        {
+            if (lua_type(L, -1) != LUA_TTABLE)
+                return "configuration value for key \"lint\" must be a table";
+            nlohmann::json lintObj = nlohmann::json::object();
+            lua_pushnil(L);
+            size_t count = 0;
+            while (lua_next(L, -2) != 0)
+            {
+                if (++count > kMaxConfigEntries)
+                    return "configuration \"lint\" table has too many entries";
+                if (lua_type(L, -2) != LUA_TSTRING)
+                    return "configuration keys in \"lint\" table must be strings";
+                if (lua_type(L, -1) != LUA_TBOOLEAN)
+                    return "configuration values in \"lint\" table must be booleans";
+                size_t lkLen = 0;
+                const char* lkStr = lua_tolstring(L, -2, &lkLen);
+                lintObj[std::string(lkStr ? lkStr : "", lkLen)] = lua_toboolean(L, -1) != 0;
+                lua_pop(L, 1);
+            }
+            jsonObj["lint"] = std::move(lintObj);
+        }
+        else if (key == "globals")
+        {
+            if (lua_type(L, -1) != LUA_TTABLE)
+                return "configuration value for key \"globals\" must be an array of strings";
+            std::vector<std::pair<size_t, std::string>> entries;
+            lua_pushnil(L);
+            size_t count = 0;
+            while (lua_next(L, -2) != 0)
+            {
+                if (++count > kMaxConfigEntries)
+                    return "configuration \"globals\" table has too many entries";
+                if (lua_type(L, -2) != LUA_TNUMBER)
+                    return "configuration array \"globals\" must only have numeric keys";
+                const double rawIdx = lua_tonumber(L, -2);
+                if (!std::isfinite(rawIdx) || rawIdx < 1.0 || rawIdx > static_cast<double>(kMaxConfigEntries) ||
+                    std::floor(rawIdx) != rawIdx)
+                    return "configuration array \"globals\" contains invalid numeric key";
+                if (lua_type(L, -1) != LUA_TSTRING)
+                    return "configuration value in \"globals\" table must be a string";
+                size_t gLen = 0;
+                const char* gStr = lua_tolstring(L, -1, &gLen);
+                entries.emplace_back(static_cast<size_t>(rawIdx), std::string(gStr ? gStr : "", gLen));
+                lua_pop(L, 1);
+            }
+            std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            nlohmann::json globalsArr = nlohmann::json::array();
+            for (size_t idx = 0; idx < entries.size(); ++idx)
+            {
+                if (entries[idx].first != idx + 1)
+                    return "configuration array \"globals\" contains invalid numeric key";
+                globalsArr.push_back(std::move(entries[idx].second));
+            }
+            jsonObj["globals"] = std::move(globalsArr);
+        }
+        else if (key == "aliases")
+        {
+            if (lua_type(L, -1) != LUA_TTABLE)
+                return "configuration value for key \"aliases\" must be a table";
+            nlohmann::json aliasesObj = nlohmann::json::object();
+            lua_pushnil(L);
+            size_t count = 0;
+            while (lua_next(L, -2) != 0)
+            {
+                if (++count > kMaxConfigEntries)
+                    return "configuration \"aliases\" table has too many entries";
+                if (lua_type(L, -2) != LUA_TSTRING)
+                    return "configuration keys in \"aliases\" table must be strings";
+                if (lua_type(L, -1) != LUA_TSTRING)
+                    return "configuration values in \"aliases\" table must be strings";
+                size_t akLen = 0, avLen = 0;
+                const char* akStr = lua_tolstring(L, -2, &akLen);
+                const char* avStr = lua_tolstring(L, -1, &avLen);
+                aliasesObj[std::string(akStr ? akStr : "", akLen)] = std::string(avStr ? avStr : "", avLen);
+                lua_pop(L, 1);
+            }
+            jsonObj["aliases"] = std::move(aliasesObj);
+        }
+
+        lua_pop(L, 1);
+    }
+
+    if (jsonObj.empty())
+        return std::nullopt;
+
+    std::string serialized;
+    try
+    {
+        serialized = jsonObj.dump();
+    }
+    catch (const nlohmann::json::exception&)
+    {
+        return "configuration contains invalid UTF-8 string";
+    }
+
+    return WorkspaceFileResolver::parseConfig(configPath, serialized, result);
 }
 
 const Luau::Config& WorkspaceFileResolver::readConfigRec(const Uri& uri, const Luau::TypeCheckLimits& limits) const
@@ -257,37 +517,43 @@ const Luau::Config& WorkspaceFileResolver::readConfigRec(const Uri& uri, const L
         return it->second;
 
     Luau::Config result = defaultConfig;
-    if (const auto& parent = uri.parent())
+    if (const auto& parent = uri.parent(); parent && (rootUri.path.empty() || rootUri.isAncestorOf(*parent)))
         result = readConfigRec(*parent, limits);
 
     auto configPath = uri.resolvePath(Luau::kConfigName);
     auto luauConfigPath = uri.resolvePath(Luau::kLuauConfigName);
 
-    if (std::optional<std::string> contents = Luau::FileUtils::readFile(luauConfigPath.fsPath()))
+    const bool allowLuauConfig = !client || client->workspaceTrusted;
+    if (allowLuauConfig)
     {
-        if (client)
-            client->sendLogMessage(lsp::MessageType::Info, "Loading Luau configuration from " + luauConfigPath.fsPath());
-
-        std::optional<std::string> error = parseLuauConfig(configPath, *contents, result, limits);
-        if (error)
+        if (std::optional<std::string> contents = Luau::FileUtils::readFile(luauConfigPath.fsPath()))
         {
             if (client)
+                client->sendLogMessage(lsp::MessageType::Info, "Loading Luau configuration from " + luauConfigPath.fsPath());
+
+            std::optional<std::string> error =
+                contents->size() > 1024 * 1024 ? std::optional<std::string>("Luau configuration file exceeds 1 MiB limit")
+                                               : parseLuauConfig(luauConfigPath, *contents, result, limits);
+            if (error)
             {
-                lsp::Diagnostic diagnostic{{{0, 0}, {0, 0}}};
-                diagnostic.message = *error;
-                diagnostic.severity = lsp::DiagnosticSeverity::Error;
-                diagnostic.source = "Luau";
-                client->publishDiagnostics({configPath, std::nullopt, {diagnostic}});
+                if (client)
+                {
+                    lsp::Diagnostic diagnostic{{{0, 0}, {0, 0}}};
+                    diagnostic.message = *error;
+                    diagnostic.severity = lsp::DiagnosticSeverity::Error;
+                    diagnostic.source = "Luau";
+                    client->publishDiagnostics({luauConfigPath, std::nullopt, {diagnostic}});
+                }
+                else
+                    // TODO: this should never be reached anymore
+                    std::cerr << luauConfigPath.toString() << ": " << *error;
             }
             else
-                // TODO: this should never be reached anymore
-                std::cerr << configPath.toString() << ": " << *error;
-        }
-        else
-        {
-            if (client)
-                // Clear errors presented for file
-                client->publishDiagnostics({configPath, std::nullopt, {}});
+            {
+                if (client)
+                    // Clear errors presented for file
+                    client->publishDiagnostics({luauConfigPath, std::nullopt, {}});
+            }
         }
     }
     if (std::optional<std::string> contents = Luau::FileUtils::readFile(configPath.fsPath()))

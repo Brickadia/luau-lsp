@@ -151,3 +151,4 @@ public:
 
 Uri resolveAliasLocation(const Luau::Config::AliasInfo& aliasInfo);
 std::optional<Uri> resolveAlias(const std::string& path, const Luau::Config& config, const Uri& from);
+bool isPathAllowedForWorkspace(const WorkspaceFileResolver* fileResolver, const Uri& uri);

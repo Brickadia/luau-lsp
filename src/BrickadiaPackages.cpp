@@ -2,17 +2,36 @@
 #include "BrickadiaContentInternal.hpp"
 
 #include <algorithm>
-#include <sstream>
 
+#include "LSP/BoundedJson.hpp"
 #include "LSP/BrzArchive.hpp"
+#include "LSP/Utils.hpp"
 #include "Luau/Parser.h"
-#include "LuauFileUtils.hpp"
-#include "nlohmann/json.hpp"
 
 using namespace BrickadiaContentInternal;
 
 namespace
 {
+
+constexpr size_t kMaxBundleJsonBytes = 1u * 1024u * 1024u;
+constexpr size_t kMaxContentIndexJsonBytes = 32u * 1024u * 1024u;
+constexpr size_t kMaxAssetRedirectsIniBytes = 16u * 1024u * 1024u;
+constexpr size_t kMaxDefineFileBytes = 4u * 1024u * 1024u;
+constexpr size_t kMaxArchiveScanBytes = 64u * 1024u * 1024u;
+constexpr size_t kMaxSearchDirsPerIndex = 16;
+constexpr size_t kMaxDependenciesPerPackage = 128;
+constexpr size_t kMaxPackages = 256;
+constexpr int kMaxDefineWalkDepth = 32;
+constexpr size_t kMaxDefineFilesPerPackage = 2000;
+
+std::string canonicalPackageKey(const std::filesystem::path& path, const std::filesystem::path& trustedPrefix = {})
+{
+    if (!isSafeLocalPathChain(path, trustedPrefix))
+        return BrickadiaContentIndex::normalizePathKey(path);
+    std::error_code ec;
+    const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
+    return BrickadiaContentIndex::normalizePathKey(ec ? path : canonical);
+}
 
 const std::unordered_map<std::string, std::vector<std::string>> kAssetClassSubclasses = {
     {"MaterialInterface", {"Material", "MaterialInstance", "MaterialInstanceConstant", "MaterialInstanceDynamic"}},
@@ -29,16 +48,25 @@ std::optional<std::string> extractIniQuotedField(std::string_view line, std::str
     pattern.append(key);
     pattern.append("=\"");
 
-    const size_t pos = line.find(pattern);
-    if (pos == std::string_view::npos)
-        return std::nullopt;
+    size_t searchFrom = 0;
+    while (searchFrom < line.size())
+    {
+        const size_t pos = line.find(pattern, searchFrom);
+        if (pos == std::string_view::npos)
+            return std::nullopt;
 
-    const size_t start = pos + pattern.size();
-    const size_t end = line.find('"', start);
-    if (end == std::string_view::npos)
-        return std::nullopt;
+        if (pos == 0 || line[pos - 1] == '(' || line[pos - 1] == ',' || line[pos - 1] == ' ' || line[pos - 1] == '\t')
+        {
+            const size_t start = pos + pattern.size();
+            const size_t end = line.find('"', start);
+            if (end == std::string_view::npos)
+                return std::nullopt;
+            return std::string(line.substr(start, end - start));
+        }
+        searchFrom = pos + 1;
+    }
 
-    return std::string(line.substr(start, end - start));
+    return std::nullopt;
 }
 
 std::optional<std::string_view> getTableKeyString(const Luau::AstExprTable::Item& item)
@@ -225,11 +253,12 @@ bool BrickadiaContentIndex::updateDocument(const Uri& uri, const std::string& so
         return false;
 
     const std::string fsPath = uri.fsPath();
-    const std::string key = normalizePathKey(fsPath);
+    const std::filesystem::path nativePath = pathFromUtf8(fsPath);
+    const std::string key = normalizePathKey(nativePath);
     filePathsByKey[key] = fsPath;
 
     auto defs = extractDefinitionsFromSource(source);
-    const bool isDefine = isDefineLuauPath(std::filesystem::path(fsPath));
+    const bool isDefine = isDefineLuauPath(nativePath);
     bool overlayChanged = false;
 
     if (isDefine)
@@ -258,10 +287,7 @@ bool BrickadiaContentIndex::updateDocument(const Uri& uri, const std::string& so
         overlayChanged = !overlayDefinitionsEqual(*prevDefs, defs);
     }
 
-    if (defs.empty())
-        inMemoryFileDefinitions[key].clear();
-    else
-        inMemoryFileDefinitions[key] = std::move(defs);
+    inMemoryFileDefinitions[key] = std::move(defs);
 
     return overlayChanged;
 }
@@ -271,7 +297,7 @@ bool BrickadiaContentIndex::closeDocument(const Uri& uri)
     if (uri.scheme != "file")
         return false;
 
-    const std::filesystem::path fsPath(uri.fsPath());
+    const std::filesystem::path fsPath = pathFromUtf8(uri.fsPath());
     const std::string key = normalizePathKey(fsPath);
 
     std::vector<ExtractedDefinition> previousInMemory;
@@ -295,9 +321,9 @@ bool BrickadiaContentIndex::closeDocument(const Uri& uri)
         if (!readAttempted)
         {
             readAttempted = true;
-            if (auto content = Luau::FileUtils::readFile(fsPath.string()))
+            if (auto content = readFileBounded(fsPath, kMaxDefineFileBytes))
             {
-                filePathsByKey[key] = fsPath.string();
+                filePathsByKey[key] = pathToUtf8(fsPath);
                 diskDefs = extractDefinitionsFromSource(*content);
                 reloadedFromDisk = true;
             }
@@ -318,8 +344,8 @@ bool BrickadiaContentIndex::onDidChangeWatchedFile(const lsp::FileEvent& change)
     if (change.uri.scheme != "file")
         return false;
 
-    const std::filesystem::path fsPath(change.uri.fsPath());
-    const std::string filename = fsPath.filename().string();
+    const std::filesystem::path fsPath = pathFromUtf8(change.uri.fsPath());
+    const std::string filename = pathToUtf8(fsPath.filename());
 
     if (filename == "BrickadiaContentIndex.json")
     {
@@ -359,24 +385,39 @@ bool BrickadiaContentIndex::onDidChangeWatchedFile(const lsp::FileEvent& change)
 
     for (auto& [pkgKey, cache] : packageDiskCaches)
     {
-        if (cache.isArchive || !isPathUnderDirectory(key, pkgKey))
+        if (cache.isArchive)
+            continue;
+
+        const bool pathInsidePkg = isPathUnderDirectory(key, pkgKey) || key == pkgKey;
+        const bool pkgInsideDeletedPath = change.type == lsp::FileChangeType::Deleted && isPathUnderDirectory(pkgKey, key);
+        if (!pathInsidePkg && !pkgInsideDeletedPath)
             continue;
 
         matchedPackage = true;
-        auto existingIt = cache.fileDefinitions.find(key);
-        const std::vector<ExtractedDefinition>& oldDefs = existingIt != cache.fileDefinitions.end() ? existingIt->second : kEmptyDefs;
 
         if (change.type == lsp::FileChangeType::Deleted)
         {
-            if (!overlayDefinitionsEqual(oldDefs, kEmptyDefs))
-                overlayChanged = true;
-            cache.fileDefinitions.erase(key);
+            for (auto fileIt = cache.fileDefinitions.begin(); fileIt != cache.fileDefinitions.end();)
+            {
+                if (fileIt->first == key || isPathUnderDirectory(fileIt->first, key))
+                {
+                    if (!overlayDefinitionsEqual(fileIt->second, kEmptyDefs))
+                        overlayChanged = true;
+                    fileIt = cache.fileDefinitions.erase(fileIt);
+                }
+                else
+                {
+                    ++fileIt;
+                }
+            }
         }
         else if (isDefine)
         {
-            if (auto content = Luau::FileUtils::readFile(fsPath.string()))
+            auto existingIt = cache.fileDefinitions.find(key);
+            const std::vector<ExtractedDefinition>& oldDefs = existingIt != cache.fileDefinitions.end() ? existingIt->second : kEmptyDefs;
+            if (auto content = readFileBounded(fsPath, kMaxDefineFileBytes))
             {
-                filePathsByKey[key] = fsPath.string();
+                filePathsByKey[key] = pathToUtf8(fsPath);
                 auto newDefs = extractDefinitionsFromSource(*content);
                 if (!overlayDefinitionsEqual(oldDefs, newDefs))
                     overlayChanged = true;
@@ -394,14 +435,13 @@ bool BrickadiaContentIndex::onDidChangeWatchedFile(const lsp::FileEvent& change)
 void BrickadiaContentIndex::loadJsonIndexFile(const std::filesystem::path& jsonPath)
 {
     const std::string key = normalizePathKey(jsonPath);
-    std::error_code ec;
-    const bool exists = std::filesystem::is_regular_file(jsonPath, ec) && !ec;
-    if (!exists)
+    if (!isRegularNonSymlinkFile(jsonPath))
     {
         jsonIndexCache.erase(key);
         return;
     }
 
+    std::error_code ec;
     const auto mtime = std::filesystem::last_write_time(jsonPath, ec);
     if (auto it = jsonIndexCache.find(key); it != jsonIndexCache.end() && it->second.exists && !ec && it->second.mtime == mtime)
         return;
@@ -410,14 +450,14 @@ void BrickadiaContentIndex::loadJsonIndexFile(const std::filesystem::path& jsonP
     entry.exists = true;
     entry.mtime = mtime;
 
-    auto contents = Luau::FileUtils::readFile(jsonPath.string());
+    auto contents = readFileBounded(jsonPath, kMaxContentIndexJsonBytes);
     if (!contents)
     {
         jsonIndexCache[key] = std::move(entry);
         return;
     }
 
-    nlohmann::json doc = nlohmann::json::parse(*contents, nullptr, /* allow_exceptions= */ false);
+    nlohmann::json doc = parseJsonBounded(*contents);
     if (doc.is_discarded() || !doc.is_object())
     {
         jsonIndexCache[key] = std::move(entry);
@@ -445,19 +485,31 @@ void BrickadiaContentIndex::loadJsonIndexFile(const std::filesystem::path& jsonP
         readMap(doc["assets"], entry.assets);
     if (doc.contains("packageSearchDirs") && doc["packageSearchDirs"].is_array())
     {
+        const std::filesystem::path rootPath =
+            (!workspaceRoot.path.empty() && workspaceRoot.scheme == "file") ? pathFromUtf8(workspaceRoot.fsPath()) : std::filesystem::path{};
+
         for (const auto& item : doc["packageSearchDirs"])
         {
-            if (item.is_string())
-            {
-                const std::string raw = item.get<std::string>();
-                if (!raw.empty())
-                {
-                    std::filesystem::path dirPath(raw);
-                    if (dirPath.is_relative())
-                        dirPath = jsonPath.parent_path() / dirPath;
-                    entry.packageSearchDirs.push_back(dirPath.lexically_normal());
-                }
-            }
+            if (entry.packageSearchDirs.size() >= kMaxSearchDirsPerIndex)
+                break;
+            if (!item.is_string())
+                continue;
+
+            const std::string raw = item.get<std::string>();
+            if (raw.empty())
+                continue;
+
+            std::filesystem::path dirPath = pathFromUtf8(raw);
+            if (isUncOrDevicePath(dirPath))
+                continue;
+            if (dirPath.is_relative())
+                dirPath = jsonPath.parent_path() / dirPath;
+            dirPath = dirPath.lexically_normal();
+            // Reject UNC paths and any symlink/junction segment before ever probing or canonicalizing.
+            if (!isSafeLocalPathChain(dirPath, rootPath))
+                continue;
+
+            entry.packageSearchDirs.push_back(std::move(dirPath));
         }
     }
 
@@ -520,8 +572,8 @@ void BrickadiaContentIndex::loadAssetRedirectsIni(const std::filesystem::path& s
 
     if (!assetRedirectsIniCache.path.empty())
     {
-        iniPath = assetRedirectsIniCache.path;
-        if (!std::filesystem::is_regular_file(iniPath, ec) || ec)
+        iniPath = pathFromUtf8(assetRedirectsIniCache.path);
+        if (!isRegularNonSymlinkFile(iniPath))
         {
             assetRedirectsIniCache = AssetRedirectsIniCache{};
             iniPath.clear();
@@ -532,19 +584,20 @@ void BrickadiaContentIndex::loadAssetRedirectsIni(const std::filesystem::path& s
     {
         assetRedirectsIniCache.searched = true;
         std::filesystem::path dir = startDir;
-        while (!dir.empty())
+        for (int depth = 0; depth < 4 && !dir.empty(); ++depth)
         {
-            std::filesystem::path candidate = dir / "Config" / "DefaultAssetRedirects.ini";
-            if (std::filesystem::is_regular_file(candidate, ec) && !ec)
+            const std::filesystem::path configDir = dir / "Config";
+            const std::filesystem::path candidate = configDir / "DefaultAssetRedirects.ini";
+            if (isNonSymlinkDirectory(configDir) && isRegularNonSymlinkFile(candidate))
             {
                 iniPath = candidate;
-                assetRedirectsIniCache.path = iniPath.string();
+                assetRedirectsIniCache.path = pathToUtf8(iniPath);
                 break;
             }
             std::filesystem::path parent = dir.parent_path();
             if (parent == dir)
                 break;
-            dir = parent;
+            dir = std::move(parent);
         }
     }
 
@@ -560,19 +613,13 @@ void BrickadiaContentIndex::loadAssetRedirectsIni(const std::filesystem::path& s
     assetRedirectsIniCache.mtime = mtime;
     assetRedirectsIniCache.loaded = true;
 
-    auto contents = Luau::FileUtils::readFile(iniPath.string());
+    auto contents = readFileBounded(iniPath, kMaxAssetRedirectsIniBytes);
     if (!contents)
         return;
 
-    std::istringstream stream(*contents);
-    std::string line;
     bool inSection = false;
-    while (std::getline(stream, line))
+    for (std::string_view sv : splitLinesView(*contents))
     {
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-
-        std::string_view sv(line);
         while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t'))
             sv.remove_prefix(1);
 
@@ -606,18 +653,21 @@ void BrickadiaContentIndex::refreshExternalIndices(const Uri& documentUri)
 {
     for (const std::string& defPath : configuredDefinitionsPaths)
     {
-        std::filesystem::path dir = std::filesystem::path(defPath).parent_path();
+        std::filesystem::path dir = pathFromUtf8(defPath).parent_path();
         if (!dir.empty())
             loadJsonIndexFile(dir / "BrickadiaContentIndex.json");
     }
 
+    if (!workspaceTrusted)
+        return;
+
     auto scanAncestorTypesDir = [this](std::filesystem::path dir)
     {
-        std::error_code ec;
         for (int depth = 0; depth < 4 && !dir.empty(); ++depth)
         {
-            std::filesystem::path candidate = dir / ".types" / "BrickadiaContentIndex.json";
-            if (std::filesystem::is_regular_file(candidate, ec) && !ec)
+            const std::filesystem::path typesDir = dir / ".types";
+            const std::filesystem::path candidate = typesDir / "BrickadiaContentIndex.json";
+            if (isNonSymlinkDirectory(typesDir) && isRegularNonSymlinkFile(candidate))
             {
                 loadJsonIndexFile(candidate);
                 break;
@@ -625,25 +675,27 @@ void BrickadiaContentIndex::refreshExternalIndices(const Uri& documentUri)
             std::filesystem::path parent = dir.parent_path();
             if (parent == dir)
                 break;
-            dir = parent;
+            dir = std::move(parent);
         }
     };
 
     if (documentUri.scheme == "file")
-        scanAncestorTypesDir(std::filesystem::path(documentUri.fsPath()).parent_path());
+        scanAncestorTypesDir(pathFromUtf8(documentUri.fsPath()).parent_path());
     if (!workspaceRoot.path.empty())
-        scanAncestorTypesDir(std::filesystem::path(workspaceRoot.fsPath()));
+        scanAncestorTypesDir(pathFromUtf8(workspaceRoot.fsPath()));
 
     if (!workspaceRoot.path.empty())
-        loadAssetRedirectsIni(std::filesystem::path(workspaceRoot.fsPath()));
+        loadAssetRedirectsIni(pathFromUtf8(workspaceRoot.fsPath()));
     else if (documentUri.scheme == "file")
-        loadAssetRedirectsIni(std::filesystem::path(documentUri.fsPath()).parent_path());
+        loadAssetRedirectsIni(pathFromUtf8(documentUri.fsPath()).parent_path());
 }
 
 std::optional<BrickadiaContentIndex::PackageManifest> BrickadiaContentIndex::readPackageManifest(const std::filesystem::path& packagePath)
 {
-    std::error_code ec;
-    const bool isArchive = isBrzExtension(packagePath) && std::filesystem::is_regular_file(packagePath, ec) && !ec;
+    if (isUncOrDevicePath(packagePath))
+        return std::nullopt;
+
+    const bool isArchive = isBrzExtension(packagePath) && isRegularNonSymlinkFile(packagePath);
 
     std::filesystem::path cacheTarget;
     if (isArchive)
@@ -658,67 +710,91 @@ std::optional<BrickadiaContentIndex::PackageManifest> BrickadiaContentIndex::rea
         cacheTarget = std::move(*manifestPath);
     }
 
+    std::error_code ec;
     const std::string key = normalizePathKey(cacheTarget);
     const auto mtime = std::filesystem::last_write_time(cacheTarget, ec);
     if (auto it = manifestCache.find(key); it != manifestCache.end() && !ec && it->second.mtime == mtime)
-        return it->second;
+        return it->second.manifest;
+
+    auto cacheNegative = [&]() -> std::optional<PackageManifest>
+    {
+        if (!ec)
+            manifestCache[key] = ManifestCacheEntry{mtime, std::nullopt};
+        return std::nullopt;
+    };
 
     std::optional<std::string> contents;
     if (isArchive)
     {
         auto archive = BrzArchive::open(packagePath);
         if (!archive)
-            return std::nullopt;
-        contents = archive->readFile("bundle.json");
+            return cacheNegative();
+        contents = archive->readFile("bundle.json", kMaxBundleJsonBytes);
         if (!contents)
-            contents = archive->readFile("Meta/Bundle.json");
+            contents = archive->readFile("Meta/Bundle.json", kMaxBundleJsonBytes);
     }
     else
     {
-        contents = Luau::FileUtils::readFile(cacheTarget.string());
+        contents = readFileBounded(cacheTarget, kMaxBundleJsonBytes);
     }
 
     if (!contents)
-        return std::nullopt;
+        return cacheNegative();
 
-    nlohmann::json doc = nlohmann::json::parse(*contents, nullptr, /* allow_exceptions= */ false);
+    nlohmann::json doc = parseJsonBounded(*contents);
     if (doc.is_discarded() || !doc.is_object())
-        return std::nullopt;
+        return cacheNegative();
 
     PackageManifest manifest;
     manifest.mtime = mtime;
     if (doc.contains("modId") && doc["modId"].is_string())
         manifest.id = doc["modId"].get<std::string>();
     else
-        manifest.id = isArchive ? packagePath.stem().string() : packagePath.filename().string();
+        manifest.id = isArchive ? pathToUtf8(packagePath.stem()) : pathToUtf8(packagePath.filename());
+
+    if (!isValidPackageId(manifest.id))
+        return cacheNegative();
 
     if (doc.contains("dependencies") && doc["dependencies"].is_array())
     {
+        std::unordered_set<std::string> seenDeps;
         for (const auto& dep : doc["dependencies"])
         {
+            if (manifest.dependencies.size() >= kMaxDependenciesPerPackage)
+                break;
+
+            std::string depId;
             if (dep.is_string())
-                manifest.dependencies.push_back(dep.get<std::string>());
+            {
+                depId = dep.get<std::string>();
+            }
             else if (dep.is_object() && dep.contains("modId") && dep["modId"].is_string())
             {
                 if (!dep.contains("type") || !dep["type"].is_string() || dep["type"].get<std::string>() != "Blocked")
-                    manifest.dependencies.push_back(dep["modId"].get<std::string>());
+                    depId = dep["modId"].get<std::string>();
             }
+
+            if (isValidPackageId(depId) && seenDeps.insert(depId).second)
+                manifest.dependencies.push_back(std::move(depId));
         }
     }
 
-    manifestCache[key] = manifest;
+    manifestCache[key] = ManifestCacheEntry{mtime, manifest};
     return manifest;
 }
 
 std::optional<std::filesystem::path> BrickadiaContentIndex::findPackageInDirs(
     const std::vector<std::filesystem::path>& searchDirs, const std::string& depId)
 {
-    if (depId.empty())
+    if (!isValidPackageId(depId))
         return std::nullopt;
+
+    const std::filesystem::path rootPath =
+        (!workspaceRoot.path.empty() && workspaceRoot.scheme == "file") ? pathFromUtf8(workspaceRoot.fsPath()) : std::filesystem::path{};
 
     for (const std::filesystem::path& packagesDir : searchDirs)
     {
-        if (packagesDir.empty())
+        if (packagesDir.empty() || !isSafeLocalPathChain(packagesDir, rootPath))
             continue;
 
         std::error_code ec;
@@ -727,7 +803,7 @@ std::optional<std::filesystem::path> BrickadiaContentIndex::findPackageInDirs(
 
         // Direct folder match takes precedence over a packed archive in the same directory.
         std::filesystem::path directDir = packagesDir / depId;
-        if (std::filesystem::is_directory(directDir, ec) && !ec)
+        if (isNonSymlinkDirectory(directDir))
         {
             auto manifest = readPackageManifest(directDir);
             if (!manifest || manifest->id == depId)
@@ -736,7 +812,7 @@ std::optional<std::filesystem::path> BrickadiaContentIndex::findPackageInDirs(
 
         // Direct <modId>.brz match.
         std::filesystem::path directBrz = packagesDir / (depId + ".brz");
-        if (std::filesystem::is_regular_file(directBrz, ec) && !ec)
+        if (isRegularNonSymlinkFile(directBrz))
         {
             auto manifest = readPackageManifest(directBrz);
             if (manifest && manifest->id == depId)
@@ -745,21 +821,20 @@ std::optional<std::filesystem::path> BrickadiaContentIndex::findPackageInDirs(
 
         // Scan loose subdirectories whose manifest declares modId == depId.
         std::optional<std::filesystem::path> archiveMatch;
-        for (const auto& entry : std::filesystem::directory_iterator(packagesDir, ec))
+        std::filesystem::directory_iterator it(packagesDir, std::filesystem::directory_options::skip_permission_denied, ec);
+        std::filesystem::directory_iterator end;
+        for (; !ec && it != end; it.increment(ec))
         {
-            if (ec)
-                break;
-
-            std::error_code entryEc;
-            if (entry.is_directory(entryEc) && !entryEc)
+            const std::filesystem::path entryPath = it->path();
+            if (isNonSymlinkDirectory(entryPath))
             {
-                if (auto manifest = readPackageManifest(entry.path()); manifest && manifest->id == depId)
-                    return entry.path();
+                if (auto manifest = readPackageManifest(entryPath); manifest && manifest->id == depId)
+                    return entryPath;
             }
-            else if (!archiveMatch && entry.is_regular_file(entryEc) && !entryEc && isBrzExtension(entry.path()))
+            else if (!archiveMatch && isRegularNonSymlinkFile(entryPath) && isBrzExtension(entryPath))
             {
-                if (auto manifest = readPackageManifest(entry.path()); manifest && manifest->id == depId)
-                    archiveMatch = entry.path();
+                if (auto manifest = readPackageManifest(entryPath); manifest && manifest->id == depId)
+                    archiveMatch = entryPath;
             }
         }
 
@@ -773,12 +848,12 @@ std::optional<std::filesystem::path> BrickadiaContentIndex::findPackageInDirs(
 const BrickadiaContentIndex::PackageDiskCache& BrickadiaContentIndex::ensurePackageScanned(const std::filesystem::path& packagePath)
 {
     const std::string pkgKey = normalizePathKey(packagePath);
-    std::error_code ec;
-    const bool isArchive = isBrzExtension(packagePath) && std::filesystem::is_regular_file(packagePath, ec) && !ec;
+    const bool isArchive = isBrzExtension(packagePath) && isRegularNonSymlinkFile(packagePath);
 
     auto& cache = packageDiskCaches[pkgKey];
     if (isArchive)
     {
+        std::error_code ec;
         const auto mtime = std::filesystem::last_write_time(packagePath, ec);
         if (cache.scanned && cache.isArchive && !ec && cache.mtime == mtime)
             return cache;
@@ -792,12 +867,24 @@ const BrickadiaContentIndex::PackageDiskCache& BrickadiaContentIndex::ensurePack
         if (!archive)
             return cache;
 
+        std::unordered_set<uint32_t> seenBlobs;
+        size_t totalScannedBytes = 0;
+        size_t scannedFiles = 0;
         for (const BrzFileEntry& entry : archive->files())
         {
             if (!isArchiveDefineLuauPath(entry.path))
                 continue;
-            if (auto content = archive->readEntry(entry))
+            if (!seenBlobs.insert(entry.blobIndex).second)
+                continue;
+            if (++scannedFiles > kMaxDefineFilesPerPackage || totalScannedBytes >= kMaxArchiveScanBytes)
+                break;
+
+            const size_t maxRead = std::min(kMaxDefineFileBytes, kMaxArchiveScanBytes - totalScannedBytes);
+            if (auto content = archive->readEntry(entry, maxRead))
+            {
+                totalScannedBytes += content->size();
                 cache.fileDefinitions[entry.path] = extractDefinitionsFromSource(*content);
+            }
         }
         return cache;
     }
@@ -805,27 +892,50 @@ const BrickadiaContentIndex::PackageDiskCache& BrickadiaContentIndex::ensurePack
     if (cache.scanned && !cache.isArchive)
         return cache;
 
-    cache.scanned = true;
     cache.isArchive = false;
     cache.fileDefinitions.clear();
     std::filesystem::path defineDir = packagePath / "define";
-    if (!std::filesystem::is_directory(defineDir, ec) || ec)
-        return cache;
-
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(defineDir, ec))
+    if (!isNonSymlinkDirectory(defineDir))
     {
-        if (ec || !entry.is_regular_file(ec))
+        cache.scanned = true;
+        return cache;
+    }
+
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(defineDir, std::filesystem::directory_options::skip_permission_denied, ec);
+    std::filesystem::recursive_directory_iterator end;
+    size_t scannedFiles = 0;
+    for (; !ec && it != end; it.increment(ec))
+    {
+        const std::filesystem::path entryPath = it->path();
+        std::error_code entryEc;
+        const auto st = std::filesystem::symlink_status(entryPath, entryEc);
+        if (entryEc)
             continue;
-        const auto ext = entry.path().extension();
+
+        if (st.type() == std::filesystem::file_type::directory)
+        {
+            if (it.depth() >= kMaxDefineWalkDepth || !isNonSymlinkDirectory(entryPath))
+                it.disable_recursion_pending();
+            continue;
+        }
+
+        if (st.type() != std::filesystem::file_type::regular || !isRegularNonSymlinkFile(entryPath))
+            continue;
+
+        const std::string ext = toLowerCopy(pathToUtf8(entryPath.extension()));
         if (ext != ".luau" && ext != ".lua")
             continue;
+        if (++scannedFiles > kMaxDefineFilesPerPackage)
+            break;
 
-        const std::string fileKey = normalizePathKey(entry.path());
-        filePathsByKey[fileKey] = entry.path().string();
-        if (auto content = Luau::FileUtils::readFile(entry.path().string()))
+        const std::string fileKey = normalizePathKey(entryPath);
+        filePathsByKey[fileKey] = pathToUtf8(entryPath);
+        if (auto content = readFileBounded(entryPath, kMaxDefineFileBytes))
             cache.fileDefinitions[fileKey] = extractDefinitionsFromSource(*content);
     }
 
+    cache.scanned = true;
     return cache;
 }
 
@@ -849,7 +959,9 @@ std::vector<std::filesystem::path> BrickadiaContentIndex::collectConfiguredSearc
 void BrickadiaContentIndex::expandPackageDependencies(std::vector<std::filesystem::path>& packages,
     std::unordered_set<std::string>& seenPackages, const std::vector<std::filesystem::path>& configuredSearchDirs)
 {
-    for (size_t i = 0; i < packages.size(); ++i)
+    const std::filesystem::path rootPath =
+        (!workspaceRoot.path.empty() && workspaceRoot.scheme == "file") ? pathFromUtf8(workspaceRoot.fsPath()) : std::filesystem::path{};
+    for (size_t i = 0; i < packages.size() && packages.size() < kMaxPackages; ++i)
     {
         const std::filesystem::path pkgPath = packages[i];
         if (auto manifest = readPackageManifest(pkgPath))
@@ -857,19 +969,21 @@ void BrickadiaContentIndex::expandPackageDependencies(std::vector<std::filesyste
             std::vector<std::filesystem::path> searchDirs;
             std::unordered_set<std::string> seenDirs;
             const std::filesystem::path parentDir = pkgPath.parent_path();
-            if (!parentDir.empty() && seenDirs.insert(normalizePathKey(parentDir)).second)
+            if (!parentDir.empty() && seenDirs.insert(canonicalPackageKey(parentDir, rootPath)).second)
                 searchDirs.push_back(parentDir);
             for (const std::filesystem::path& dir : configuredSearchDirs)
             {
-                if (seenDirs.insert(normalizePathKey(dir)).second)
+                if (isSafeLocalPathChain(dir, rootPath) && seenDirs.insert(canonicalPackageKey(dir, rootPath)).second)
                     searchDirs.push_back(dir);
             }
 
             for (const std::string& dep : manifest->dependencies)
             {
+                if (packages.size() >= kMaxPackages)
+                    break;
                 if (auto depPath = findPackageInDirs(searchDirs, dep))
                 {
-                    if (seenPackages.insert(normalizePathKey(*depPath)).second)
+                    if (seenPackages.insert(canonicalPackageKey(*depPath, rootPath)).second)
                         packages.push_back(*depPath);
                 }
             }
@@ -885,34 +999,41 @@ std::vector<std::filesystem::path> BrickadiaContentIndex::collectWorkspacePackag
     std::unordered_set<std::string> seenPackages;
     auto queuePackage = [&](const std::filesystem::path& pkgPath)
     {
-        if (seenPackages.insert(normalizePathKey(pkgPath)).second)
+        if (packagesToScan.size() >= kMaxPackages)
+            return;
+        if (seenPackages.insert(canonicalPackageKey(pkgPath)).second)
             packagesToScan.push_back(pkgPath);
     };
 
     auto scanPackagesInDir = [&](const std::filesystem::path& dirPath)
     {
+        if (isUncOrDevicePath(dirPath))
+            return;
         std::error_code dirEc;
         if (!std::filesystem::is_directory(dirPath, dirEc) || dirEc)
             return;
         std::vector<std::pair<std::string, std::filesystem::path>> found;
-        for (const auto& entry : std::filesystem::directory_iterator(dirPath, dirEc))
+        std::filesystem::directory_iterator it(dirPath, std::filesystem::directory_options::skip_permission_denied, dirEc);
+        std::filesystem::directory_iterator end;
+        for (; !dirEc && it != end; it.increment(dirEc))
         {
-            if (dirEc)
-                break;
-            std::error_code entryEc;
-            if (!entry.is_directory(entryEc) || entryEc)
+            const std::filesystem::path entryPath = it->path();
+            if (!isNonSymlinkDirectory(entryPath))
                 continue;
-            if (isPackageRootDir(entry.path()))
-                found.emplace_back(normalizePathKey(entry.path()), entry.path());
+            if (isPackageRootDir(entryPath))
+                found.emplace_back(normalizePathKey(entryPath), entryPath);
         }
         std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         for (const auto& [_, path] : found)
             queuePackage(path);
     };
 
+    const std::filesystem::path stopRoot =
+        (!workspaceTrusted && workspaceRoot.scheme == "file") ? pathFromUtf8(workspaceRoot.fsPath()) : std::filesystem::path{};
+
     if (workspaceRoot.scheme == "file")
     {
-        std::filesystem::path rootPath(workspaceRoot.fsPath());
+        std::filesystem::path rootPath = pathFromUtf8(workspaceRoot.fsPath());
         if (isPackageRootDir(rootPath))
         {
             queuePackage(rootPath);
@@ -920,7 +1041,8 @@ std::vector<std::filesystem::path> BrickadiaContentIndex::collectWorkspacePackag
         else
         {
             scanPackagesInDir(rootPath);
-            scanPackagesInDir(rootPath / "Packages");
+            if (isNonSymlinkDirectory(rootPath / "Packages"))
+                scanPackagesInDir(rootPath / "Packages");
         }
     }
 
@@ -935,12 +1057,67 @@ std::vector<std::filesystem::path> BrickadiaContentIndex::collectWorkspacePackag
         auto pathIt = filePathsByKey.find(fileKey);
         if (pathIt == filePathsByKey.end())
             continue;
-        if (auto pkgRoot = findEnclosingPackageRoot(std::filesystem::path(pathIt->second).parent_path()); !pkgRoot.empty())
+        if (auto pkgRoot = findEnclosingPackageRoot(pathFromUtf8(pathIt->second).parent_path(), false, false, stopRoot); !pkgRoot.empty())
             queuePackage(pkgRoot);
     }
 
     expandPackageDependencies(packagesToScan, seenPackages, configuredSearchDirs);
-    return packagesToScan;
+
+    // Order packages dependency-first so dependent packages override their dependencies.
+    std::unordered_map<std::string, size_t> indexByModId;
+    indexByModId.reserve(packagesToScan.size());
+    std::vector<std::optional<PackageManifest>> manifests(packagesToScan.size());
+    for (size_t i = 0; i < packagesToScan.size(); ++i)
+    {
+        manifests[i] = readPackageManifest(packagesToScan[i]);
+        if (manifests[i])
+            indexByModId.emplace(manifests[i]->id, i);
+    }
+
+    std::vector<std::vector<size_t>> depsByIdx(packagesToScan.size());
+    for (size_t i = 0; i < packagesToScan.size(); ++i)
+    {
+        if (!manifests[i])
+            continue;
+        for (const std::string& dep : manifests[i]->dependencies)
+        {
+            if (auto it = indexByModId.find(dep); it != indexByModId.end() && it->second != i)
+                depsByIdx[i].push_back(it->second);
+        }
+    }
+
+    std::vector<uint8_t> visitState(packagesToScan.size(), 0);
+    std::vector<std::filesystem::path> ordered;
+    ordered.reserve(packagesToScan.size());
+    std::vector<std::pair<size_t, size_t>> stack;
+    for (size_t start = 0; start < packagesToScan.size(); ++start)
+    {
+        if (visitState[start] != 0)
+            continue;
+        visitState[start] = 1;
+        stack.emplace_back(start, 0);
+        while (!stack.empty())
+        {
+            auto& [idx, depPos] = stack.back();
+            if (depPos < depsByIdx[idx].size())
+            {
+                const size_t depIdx = depsByIdx[idx][depPos++];
+                if (visitState[depIdx] == 0)
+                {
+                    visitState[depIdx] = 1;
+                    stack.emplace_back(depIdx, 0);
+                }
+            }
+            else
+            {
+                visitState[idx] = 2;
+                ordered.push_back(std::move(packagesToScan[idx]));
+                stack.pop_back();
+            }
+        }
+    }
+
+    return ordered;
 }
 
 BrickadiaContentIndex::VisibleIdSet BrickadiaContentIndex::collectVisibleIds(const AssetIdTarget& target, const Uri& documentUri)
@@ -948,6 +1125,37 @@ BrickadiaContentIndex::VisibleIdSet BrickadiaContentIndex::collectVisibleIds(con
     refreshExternalIndices(documentUri);
 
     VisibleIdSet result;
+
+    const std::filesystem::path stopRoot =
+        (!workspaceTrusted && workspaceRoot.scheme == "file") ? pathFromUtf8(workspaceRoot.fsPath()) : std::filesystem::path{};
+
+    std::filesystem::path currentPackageRoot;
+    if (documentUri.scheme == "file")
+    {
+        currentPackageRoot = findEnclosingPackageRoot(pathFromUtf8(documentUri.fsPath()).parent_path(), true, true, stopRoot);
+        if (!currentPackageRoot.empty())
+        {
+            if (auto manifest = readPackageManifest(currentPackageRoot))
+                result.ownPackageId = manifest->id;
+        }
+    }
+
+    auto collectRedirectClass = [&](const std::string& cls, const std::string& fallbackDesc, const std::string& pathPrefix)
+    {
+        if (!assetRedirectsIniCache.loaded)
+            return;
+        if (auto it = assetRedirectsIniCache.assets.find(cls); it != assetRedirectsIniCache.assets.end())
+        {
+            for (const std::string& id : it->second)
+            {
+                result.ids.insert(id);
+                if (auto pathIt = assetRedirectsIniCache.assetPaths.find(id); pathIt != assetRedirectsIniCache.assetPaths.end())
+                    result.descriptions[id] = pathPrefix + inlineCode(pathIt->second);
+                else if (result.descriptions.find(id) == result.descriptions.end())
+                    result.descriptions[id] = fallbackDesc;
+            }
+        }
+    };
 
     auto collectIndexedAssets = [&](const std::string& className, const std::string& fallbackDesc, const std::string& pathPrefix)
     {
@@ -973,28 +1181,13 @@ BrickadiaContentIndex::VisibleIdSet BrickadiaContentIndex::collectVisibleIds(con
             }
         }
 
-        if (assetRedirectsIniCache.loaded)
-        {
-            for (const std::string& cls : matchingClasses)
-            {
-                if (auto it = assetRedirectsIniCache.assets.find(cls); it != assetRedirectsIniCache.assets.end())
-                {
-                    for (const std::string& id : it->second)
-                    {
-                        result.ids.insert(id);
-                        if (auto pathIt = assetRedirectsIniCache.assetPaths.find(id); pathIt != assetRedirectsIniCache.assetPaths.end())
-                            result.descriptions[id] = pathPrefix + pathIt->second + "`";
-                        else if (result.descriptions.find(id) == result.descriptions.end())
-                            result.descriptions[id] = fallbackDesc;
-                    }
-                }
-            }
-        }
+        for (const std::string& cls : matchingClasses)
+            collectRedirectClass(cls, fallbackDesc, pathPrefix);
     };
 
     if (target.category == AssetIdCategory::Asset)
     {
-        collectIndexedAssets(target.name, "`" + target.name + "` asset", "`" + target.name + "` asset: `");
+        collectIndexedAssets(target.name, inlineCode(target.name) + " asset", inlineCode(target.name) + " asset: ");
     }
     else
     {
@@ -1006,48 +1199,31 @@ BrickadiaContentIndex::VisibleIdSet BrickadiaContentIndex::collectVisibleIds(con
         }
 
         if (target.name == "BrickAsset")
-            collectIndexedAssets("BrickAsset", "`BrickAsset` redirect", "`BrickAsset`: `");
+            collectIndexedAssets("BrickAsset", "`BrickAsset` redirect", "`BrickAsset`: ");
 
         // Legacy Blueprint content kinds (e.g. BRDamageType) can also live in DefaultAssetRedirects.ini.
         if (assetRedirectsIniCache.loaded)
         {
+            const std::string fallbackDesc = inlineCode(target.name) + " definition";
+            const std::string pathPrefix = inlineCode(target.name) + " asset: ";
             for (const std::string& kind : matchingKinds)
             {
                 if (kind == "BrickAsset")
                     continue;
-                for (const std::string& cls : {kind, "BR" + kind})
-                {
-                    if (auto it = assetRedirectsIniCache.assets.find(cls); it != assetRedirectsIniCache.assets.end())
-                    {
-                        for (const std::string& id : it->second)
-                        {
-                            result.ids.insert(id);
-                            if (auto pathIt = assetRedirectsIniCache.assetPaths.find(id); pathIt != assetRedirectsIniCache.assetPaths.end())
-                                result.descriptions[id] = "`" + target.name + "` asset: `" + pathIt->second + "`";
-                            else if (result.descriptions.find(id) == result.descriptions.end())
-                                result.descriptions[id] = "`" + target.name + "` definition";
-                        }
-                    }
-                }
+                collectRedirectClass(kind, fallbackDesc, pathPrefix);
+                collectRedirectClass("BR" + kind, fallbackDesc, pathPrefix);
             }
         }
 
         std::vector<std::filesystem::path> configuredSearchDirs = collectConfiguredSearchDirs();
-
-        std::filesystem::path currentPackageRoot;
-        if (documentUri.scheme == "file")
-            currentPackageRoot = findEnclosingPackageRoot(std::filesystem::path(documentUri.fsPath()).parent_path(), true, true);
 
         std::vector<std::filesystem::path> packagesToInclude;
         std::unordered_set<std::string> visitedPackages;
 
         if (!currentPackageRoot.empty())
         {
-            if (auto manifest = readPackageManifest(currentPackageRoot))
-                result.ownPackageId = manifest->id;
-
             packagesToInclude.push_back(currentPackageRoot);
-            visitedPackages.insert(normalizePathKey(currentPackageRoot));
+            visitedPackages.insert(canonicalPackageKey(currentPackageRoot));
         }
 
         expandPackageDependencies(packagesToInclude, visitedPackages, configuredSearchDirs);
@@ -1068,21 +1244,24 @@ BrickadiaContentIndex::VisibleIdSet BrickadiaContentIndex::collectVisibleIds(con
                     result.locations[def.id].push_back(DefinitionLocation{actualPath, def.location});
                 }
 
-                std::string desc = "`" + target.name + "` definition";
+                std::string desc = inlineCode(target.name) + " definition";
                 if (!pkgLabel.empty())
-                    desc += " in `" + pkgLabel + "`";
+                    desc += " in " + inlineCode(pkgLabel);
 
                 if (isArchive)
                 {
                     if (!fileKey.empty())
-                        desc += " (`" + fileKey + "`)";
+                        desc += " (" + inlineCode(fileKey) + ")";
                 }
                 else if (!pkgRoot.empty())
                 {
-                    std::error_code ec;
-                    auto rel = std::filesystem::path(fileKey).lexically_relative(normalizePathKey(pkgRoot));
-                    if (!rel.empty() && !ec)
-                        desc += " (`" + rel.generic_string() + "`)";
+                    auto rel = pathFromUtf8(fileKey).lexically_relative(pathFromUtf8(normalizePathKey(pkgRoot)));
+                    std::string relStr = pathToUtf8(rel);
+#ifdef _WIN32
+                    std::replace(relStr.begin(), relStr.end(), '\\', '/');
+#endif
+                    if (!relStr.empty())
+                        desc += " (" + inlineCode(relStr) + ")";
                 }
                 result.descriptions[def.id] = std::move(desc);
             }
@@ -1094,7 +1273,7 @@ BrickadiaContentIndex::VisibleIdSet BrickadiaContentIndex::collectVisibleIds(con
         {
             const PackageDiskCache& cache = ensurePackageScanned(pkgRoot);
             const bool isArchive = isBrzExtension(pkgRoot);
-            std::string pkgLabel = isArchive ? pkgRoot.stem().string() : pkgRoot.filename().string();
+            std::string pkgLabel = isArchive ? pathToUtf8(pkgRoot.stem()) : pathToUtf8(pkgRoot.filename());
             if (auto manifest = readPackageManifest(pkgRoot); manifest && !manifest->id.empty())
                 pkgLabel = manifest->id;
 
@@ -1132,22 +1311,12 @@ BrickadiaContentIndex::VisibleIdSet BrickadiaContentIndex::collectVisibleIds(con
         // Always include the current document's own in-memory definitions (e.g. standalone files outside define/).
         if (documentUri.scheme == "file")
         {
-            const std::string currentKey = normalizePathKey(documentUri.fsPath());
+            const std::string currentKey = normalizePathKey(pathFromUtf8(documentUri.fsPath()));
             if (!consumedInMemoryFiles.count(currentKey))
             {
                 if (auto memIt = inMemoryFileDefinitions.find(currentKey); memIt != inMemoryFileDefinitions.end())
                     addDefsFromFile(currentKey, memIt->second, result.ownPackageId, currentPackageRoot, false);
             }
-        }
-    }
-
-    if (result.ownPackageId.empty() && documentUri.scheme == "file")
-    {
-        const std::filesystem::path pkgRoot = findEnclosingPackageRoot(std::filesystem::path(documentUri.fsPath()).parent_path(), false, true);
-        if (!pkgRoot.empty())
-        {
-            if (auto manifest = readPackageManifest(pkgRoot))
-                result.ownPackageId = manifest->id;
         }
     }
 

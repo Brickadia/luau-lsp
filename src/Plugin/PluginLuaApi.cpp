@@ -8,6 +8,7 @@
 #include "lualib.h"
 
 #include <cstring>
+#include <filesystem>
 
 namespace Luau::LanguageServer::Plugin
 {
@@ -181,11 +182,14 @@ static int lspWorkspaceGetRootUri(lua_State* L)
     return 1;
 }
 
-// Validates filesystem access and returns the checked Uri.
-// Throws Lua errors on failure (config disabled, wrong scheme, outside workspace).
-static Uri* validateFileAccess(lua_State* L)
+// Validates filesystem access and returns the canonicalized filesystem path.
+// Throws Lua errors on failure (untrusted, config disabled, wrong scheme, outside workspace, symlink escape).
+static std::string validateFileAccess(lua_State* L)
 {
     auto* ctx = getLuaApiContext(L);
+
+    if (!ctx->workspace->client->workspaceTrusted)
+        luaL_errorL(L, "filesystem access not available in untrusted workspace");
 
     auto config = ctx->workspace->client->getConfiguration(ctx->workspace->rootUri);
     if (!config.plugins.fileSystem.enabled)
@@ -199,14 +203,40 @@ static Uri* validateFileAccess(lua_State* L)
     if (!ctx->workspace->rootUri.isAncestorOf(*targetUri))
         luaL_errorL(L, "access denied: file is outside workspace");
 
-    return targetUri;
+    std::error_code ec;
+#ifdef _WIN32
+    const std::filesystem::path rootFs(Luau::FileUtils::fromUtf8(ctx->workspace->rootUri.fsPath()));
+    const std::filesystem::path targetFs(Luau::FileUtils::fromUtf8(targetUri->fsPath()));
+#else
+    const std::filesystem::path rootFs(ctx->workspace->rootUri.fsPath());
+    const std::filesystem::path targetFs(targetUri->fsPath());
+#endif
+    const std::filesystem::path canonRoot = std::filesystem::weakly_canonical(rootFs, ec);
+    if (ec)
+        luaL_errorL(L, "access denied: failed to resolve workspace root");
+
+    const std::filesystem::path canonTarget = std::filesystem::weakly_canonical(targetFs, ec);
+    if (ec)
+        luaL_errorL(L, "access denied: failed to resolve path");
+
+#ifdef _WIN32
+    const Uri canonRootUri = Uri::file(Luau::FileUtils::toUtf8(canonRoot.wstring()));
+    const Uri canonTargetUri = Uri::file(Luau::FileUtils::toUtf8(canonTarget.wstring()));
+#else
+    const Uri canonRootUri = Uri::file(canonRoot.string());
+    const Uri canonTargetUri = Uri::file(canonTarget.string());
+#endif
+    if (!canonRootUri.isAncestorOf(canonTargetUri))
+        luaL_errorL(L, "access denied: resolved path is outside workspace");
+
+    return canonTargetUri.fsPath();
 }
 
 static int lspFsReadFile(lua_State* L)
 {
-    Uri* targetUri = validateFileAccess(L);
+    std::string targetPath = validateFileAccess(L);
 
-    auto content = Luau::FileUtils::readFile(targetUri->fsPath());
+    auto content = Luau::FileUtils::readFile(targetPath);
     if (!content)
         luaL_errorL(L, "file not found or cannot be read");
 
@@ -216,17 +246,16 @@ static int lspFsReadFile(lua_State* L)
 
 static int lspFsExists(lua_State* L)
 {
-    Uri* targetUri = validateFileAccess(L);
+    std::string targetPath = validateFileAccess(L);
 
-    lua_pushboolean(L, Luau::FileUtils::exists(targetUri->fsPath()));
+    lua_pushboolean(L, Luau::FileUtils::exists(targetPath));
     return 1;
 }
 
 static int lspFsListDirectory(lua_State* L)
 {
-    Uri* targetUri = validateFileAccess(L);
+    std::string targetPath = validateFileAccess(L);
 
-    auto targetPath = targetUri->fsPath();
     if (!Luau::FileUtils::isDirectory(targetPath))
         luaL_errorL(L, "not a directory or does not exist");
 

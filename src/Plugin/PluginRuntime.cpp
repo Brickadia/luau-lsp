@@ -7,25 +7,40 @@
 #include "lua.h"
 #include "lualib.h"
 
+#include <cmath>
+#include <limits>
+
 namespace Luau::LanguageServer::Plugin
 {
 
 void* MemoryAllocator::allocate(void* ud, void* ptr, size_t osize, size_t nsize)
 {
     auto* allocator = static_cast<MemoryAllocator*>(ud);
+    const size_t oldSize = ptr ? osize : 0;
 
     if (nsize == 0)
     {
-        allocator->bytesUsed -= osize;
+        if (oldSize <= allocator->bytesUsed)
+            allocator->bytesUsed -= oldSize;
+        else
+            allocator->bytesUsed = 0;
         free(ptr);
         return nullptr;
     }
 
-    if (osize > allocator->bytesUsed || allocator->bytesUsed - osize + nsize > allocator->maxBytes)
+    if (oldSize > allocator->bytesUsed)
+        return nullptr;
+
+    const size_t afterFree = allocator->bytesUsed - oldSize;
+    if (nsize > allocator->maxBytes || afterFree > allocator->maxBytes - nsize)
         return nullptr; // Triggers a Lua memory error
 
-    allocator->bytesUsed += nsize - osize;
-    return realloc(ptr, nsize);
+    void* newPtr = realloc(ptr, nsize);
+    if (!newPtr)
+        return nullptr;
+
+    allocator->bytesUsed = afterFree + nsize;
+    return newPtr;
 }
 
 
@@ -36,7 +51,7 @@ namespace
 // Returns the value, or std::nullopt if the field is missing or not a number.
 std::optional<double> readNumberField(lua_State* L, const char* fieldName)
 {
-    lua_getfield(L, -1, fieldName);
+    lua_rawgetfield(L, -1, fieldName);
     if (!lua_isnumber(L, -1))
     {
         lua_pop(L, 1);
@@ -100,10 +115,13 @@ std::optional<PluginError> PluginRuntime::load()
         return PluginError{"Failed to open plugin file: " + pluginPath};
     }
 
-    // Create Lua state with memory-limited allocator
-    // state.reset() closes the old state first, freeing through our allocator
+    // Close any previous state before allocating a new one so memory accounting stays accurate.
+    state.reset();
+    memoryAllocator.bytesUsed = 0;
     state.reset(lua_newstate(MemoryAllocator::allocate, &memoryAllocator));
     lua_State* L = state.get();
+    if (!L)
+        return PluginError{"Failed to allocate Lua state"};
 
     // Open safe libraries
     luaL_openlibs(L);
@@ -168,8 +186,8 @@ std::optional<PluginError> PluginRuntime::load()
         return PluginError{"Plugin must return a table"};
     }
 
-    // Get the transformSource function (optional)
-    lua_getfield(L, -1, "transformSource");
+    // Get the transformSource function (optional) using raw access to avoid metamethod invocation.
+    lua_rawgetfield(L, -1, "transformSource");
     if (lua_isfunction(L, -1))
     {
         // Store reference to the function
@@ -258,7 +276,15 @@ std::variant<std::vector<TextEdit>, PluginError> PluginRuntime::transformSource(
     std::vector<TextEdit> edits;
 
     // Iterate over the array
+    constexpr int kMaxPluginEdits = 100000;
+    constexpr size_t kMaxTotalEditBytes = 16u * 1024u * 1024u;
+    size_t totalNewTextBytes = 0;
     int tableLen = lua_objlen(L, -1);
+    if (tableLen > kMaxPluginEdits)
+    {
+        lua_pop(L, 1);
+        return PluginError{"Plugin returned too many edits"};
+    }
     for (int i = 1; i <= tableLen; i++)
     {
         lua_rawgeti(L, -1, i);
@@ -283,10 +309,12 @@ std::variant<std::vector<TextEdit>, PluginError> PluginRuntime::transformSource(
             return PluginError{"Edit must have startLine, startColumn, endLine, endColumn numbers"};
         }
 
-        if (*rawStartLine < 1 || *rawStartColumn < 1 || *rawEndLine < 1 || *rawEndColumn < 1)
+        constexpr double kMaxPos = static_cast<double>(std::numeric_limits<int>::max());
+        auto isValidPos = [kMaxPos](double v) { return std::isfinite(v) && v >= 1.0 && v <= kMaxPos; };
+        if (!isValidPos(*rawStartLine) || !isValidPos(*rawStartColumn) || !isValidPos(*rawEndLine) || !isValidPos(*rawEndColumn))
         {
             lua_pop(L, 2);
-            return PluginError{"Edit positions must be >= 1 (1-indexed)"};
+            return PluginError{"Edit positions must be finite integers >= 1 (1-indexed)"};
         }
 
         edit.range = Luau::Location{
@@ -294,14 +322,29 @@ std::variant<std::vector<TextEdit>, PluginError> PluginRuntime::transformSource(
             {static_cast<unsigned int>(*rawEndLine) - 1, static_cast<unsigned int>(*rawEndColumn) - 1},
         };
 
-        // Get newText
-        lua_getfield(L, -1, "newText");
+        if (edit.range.end.line < edit.range.begin.line ||
+            (edit.range.end.line == edit.range.begin.line && edit.range.end.column < edit.range.begin.column))
+        {
+            lua_pop(L, 2);
+            return PluginError{"Edit end position must not precede start position"};
+        }
+
+        // Get newText using raw access to avoid metamethod invocation.
+        lua_rawgetfield(L, -1, "newText");
         if (!lua_isstring(L, -1))
         {
             lua_pop(L, 3);
             return PluginError{"Edit must have a 'newText' string"};
         }
-        edit.newText = lua_tostring(L, -1);
+        size_t textLen = 0;
+        const char* textPtr = lua_tolstring(L, -1, &textLen);
+        if (textLen > kMaxTotalEditBytes - totalNewTextBytes)
+        {
+            lua_pop(L, 3);
+            return PluginError{"Plugin edit output exceeds maximum size limit"};
+        }
+        totalNewTextBytes += textLen;
+        edit.newText.assign(textPtr ? textPtr : "", textLen);
         lua_pop(L, 1);
 
         lua_pop(L, 1); // Pop edit table

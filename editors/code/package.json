@@ -33,8 +33,15 @@
       "supported": "limited",
       "description": "Plugins and workspace-provided definition files are disabled in untrusted workspaces.",
       "restrictedConfigurations": [
+        "brickadia-luau.activation",
+        "brickadia-luau.fflags.enableByDefault",
+        "brickadia-luau.fflags.override",
+        "brickadia-luau.index.enabled",
+        "brickadia-luau.index.maxFiles",
         "brickadia-luau.plugins.enabled",
         "brickadia-luau.plugins.paths",
+        "brickadia-luau.plugins.timeoutMs",
+        "brickadia-luau.plugins.fileSystem.enabled",
         "brickadia-luau.types.definitionFiles",
         "brickadia-luau.types.contentDefinitionFiles",
         "brickadia-luau.types.documentationFiles",
@@ -215,11 +222,13 @@
             "Communicate via stdin/stdout (default)",
             "Communicate via UNIX socket/named pipe. Useful for debugging"
           ],
+          "scope": "machine",
           "default": "stdio"
         },
         "brickadia-luau.server.delayStartup": {
           "markdownDescription": "Make the server spin at startup so a debugger can attach. Only useful for debugging.",
           "type": "boolean",
+          "scope": "machine",
           "default": false
         },
         "brickadia-luau.server.baseLuaurc": {
@@ -261,7 +270,7 @@
           "markdownDescription": "Enable all non-experimental boolean Luau FFlags by default. Override individual flags with `#brickadia-luau.fflags.override#`.",
           "type": "boolean",
           "default": true,
-          "scope": "window"
+          "scope": "machine"
         },
         "brickadia-luau.fflags.override": {
           "markdownDescription": "Override FFlags passed to Luau.",
@@ -270,7 +279,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "scope": "window"
+          "scope": "machine"
         },
         "brickadia-luau.diagnostics.includeDependents": {
           "markdownDescription": "Recompute diagnostics for dependents when a file changes. Ignored when `#brickadia-luau.diagnostics.workspace#` is enabled.",
@@ -547,6 +556,8 @@
           "markdownDescription": "Maximum number of files indexed into memory.",
           "type": "number",
           "default": 10000,
+          "minimum": 0,
+          "maximum": 100000,
           "scope": "window"
         },
         "brickadia-luau.bytecode.debugLevel": {
@@ -603,6 +614,7 @@
           "type": "number",
           "default": 5000,
           "minimum": 100,
+          "maximum": 60000,
           "scope": "resource"
         },
         "brickadia-luau.plugins.fileSystem.enabled": {

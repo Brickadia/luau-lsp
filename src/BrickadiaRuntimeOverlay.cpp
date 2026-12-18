@@ -9,23 +9,30 @@ using namespace BrickadiaContentInternal;
 namespace
 {
 
-bool isValidLuauFieldIdentifier(std::string_view name)
+constexpr size_t kMaxFieldsPerDef = 512;
+constexpr size_t kMaxOverloadsPerRegistry = 512;
+constexpr size_t kMaxDefsPerKind = 2048;
+constexpr size_t kMaxTotalOverlayDefs = 4096;
+constexpr size_t kMaxOverlayBytes = 4u * 1024u * 1024u;
+
+template<typename Map, typename Fn>
+void walkExternTypeChain(const Map& metas, std::string_view startType, bool stopAtRootTypes, Fn&& fn)
 {
-    if (name.empty())
-        return false;
-    const char first = name[0];
-    if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'))
-        return false;
-    for (char ch : name)
+    std::string cur(startType);
+    for (int depth = 0; depth < 16 && !cur.empty(); ++depth)
     {
-        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'))
-            return false;
+        if (stopAtRootTypes && (cur == "Asset" || cur == "Object"))
+            break;
+        auto it = metas.find(cur);
+        if (it == metas.end())
+        {
+            fn(cur, nullptr);
+            break;
+        }
+        if (!fn(cur, &it->second))
+            break;
+        cur = it->second.superName;
     }
-    static const std::unordered_set<std::string_view> kKeywords = {
-        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
-        "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
-    };
-    return kKeywords.find(name) == kKeywords.end();
 }
 
 std::string toPascalCase(std::string_view input)
@@ -73,8 +80,8 @@ void splitContentId(std::string_view id, std::string_view& outPkg, std::string_v
     }
 }
 
-std::string allocateRuntimeTypeName(std::string_view id, bool needsKindType,
-    const std::unordered_map<std::string, int>& leafCounts, std::unordered_set<std::string>& usedNames)
+std::string allocateRuntimeTypeName(std::string_view id, bool needsKindType, const std::unordered_map<std::string, int>& leafCounts,
+    std::unordered_set<std::string>& usedNames, std::unordered_map<std::string, int>& nextSuffixByBase)
 {
     std::string_view pkg, dir, leaf;
     splitContentId(id, pkg, dir, leaf);
@@ -111,7 +118,9 @@ std::string allocateRuntimeTypeName(std::string_view id, bool needsKindType,
     if (tryClaim(full))
         return full;
 
-    int suffix = 2;
+    int& suffix = nextSuffixByBase[full];
+    if (suffix < 2)
+        suffix = 2;
     while (true)
     {
         const std::string numbered = full + "_" + std::to_string(suffix++);
@@ -149,6 +158,134 @@ std::string escapeLuauStringLiteral(std::string_view input)
 
 } // namespace
 
+bool BrickadiaContentIndex::isOverlayRelevantDefinition(const ExtractedDefinition& def) const
+{
+    if (def.kind == "Struct" || def.kind == "Component")
+        return true;
+
+    const std::string regKind = resolveRuntimeOverlayKind(def.kind);
+    if (regKind.empty())
+        return false;
+
+    if (registryUsesRecordFields(runtimeContentRegistries.at(regKind)))
+        return true;
+
+    return !def.fields.empty() || !def.sourceId.empty();
+}
+
+bool BrickadiaContentIndex::overlayDefinitionsEqual(
+    const std::vector<ExtractedDefinition>& a, const std::vector<ExtractedDefinition>& b) const
+{
+    size_t ia = 0;
+    size_t ib = 0;
+    while (true)
+    {
+        while (ia < a.size() && !isOverlayRelevantDefinition(a[ia]))
+            ++ia;
+        while (ib < b.size() && !isOverlayRelevantDefinition(b[ib]))
+            ++ib;
+
+        if (ia == a.size() || ib == b.size())
+            return ia == a.size() && ib == b.size();
+
+        const auto& da = a[ia++];
+        const auto& db = b[ib++];
+        const bool sameHeader = da.kind == db.kind && da.id == db.id && da.method == db.method && da.sourceId == db.sourceId;
+        if (!sameHeader || da.isAbstract != db.isAbstract || !(da.fields == db.fields))
+            return false;
+    }
+}
+
+bool BrickadiaContentIndex::externTypeInheritsFrom(std::string_view typeName, std::string_view ancestor) const
+{
+    bool inherits = false;
+    walkExternTypeChain(externTypeMetas, typeName, /*stopAtRootTypes=*/false,
+        [&](const std::string& cur, const ExternTypeMeta*) -> bool
+        {
+            if (cur == ancestor)
+            {
+                inherits = true;
+                return false;
+            }
+            return true;
+        });
+    return inherits;
+}
+
+std::string BrickadiaContentIndex::resolveRuntimeOverlayKind(std::string_view kind) const
+{
+    const std::string key(kind);
+    if (runtimeContentRegistries.count(key) > 0)
+        return key;
+    for (const auto& [parent, subs] : definitionKindSubtypes())
+    {
+        for (const std::string& sub : subs)
+        {
+            if (sub == kind && runtimeContentRegistries.count(parent) > 0)
+                return parent;
+        }
+    }
+    return {};
+}
+
+bool BrickadiaContentIndex::registryUsesRecordFields(std::string_view returnType) const
+{
+    bool usesRecords = false;
+    walkExternTypeChain(externTypeMetas, returnType, /*stopAtRootTypes=*/false,
+        [&](const std::string&, const ExternTypeMeta* meta) -> bool
+        {
+            if (!meta)
+                return false;
+            for (const RuntimeHookMeta& hook : meta->hooks)
+            {
+                auto aliasIt = typeAliasMetas.find(hook.eventType);
+                if (aliasIt != typeAliasMetas.end() && aliasIt->second.hasGenericParam && aliasIt->second.defaultIsTable)
+                {
+                    usesRecords = true;
+                    return false;
+                }
+            }
+            return true;
+        });
+    return usesRecords;
+}
+
+std::vector<BrickadiaContentIndex::RuntimeHookMeta> BrickadiaContentIndex::collectRegistryHooks(std::string_view returnType) const
+{
+    std::vector<std::string> chain;
+    walkExternTypeChain(externTypeMetas, returnType, /*stopAtRootTypes=*/true,
+        [&](const std::string& cur, const ExternTypeMeta* meta) -> bool
+        {
+            chain.push_back(cur);
+            return meta != nullptr;
+        });
+
+    std::vector<RuntimeHookMeta> hooks;
+    std::unordered_map<std::string, size_t> indexByName;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+    {
+        auto metaIt = externTypeMetas.find(*it);
+        if (metaIt == externTypeMetas.end())
+            continue;
+        for (const RuntimeHookMeta& hook : metaIt->second.hooks)
+        {
+            auto aliasIt = typeAliasMetas.find(hook.eventType);
+            if (aliasIt == typeAliasMetas.end() || !aliasIt->second.hasGenericParam)
+                continue;
+            if (auto existing = indexByName.find(hook.name); existing != indexByName.end())
+            {
+                hooks[existing->second] = hook;
+            }
+            else
+            {
+                indexByName[hook.name] = hooks.size();
+                hooks.push_back(hook);
+            }
+        }
+    }
+    return hooks;
+}
+
 std::string BrickadiaContentIndex::mapSchemaFieldToLuauType(const std::string& type, const std::string& refType,
     const std::unordered_map<std::string, std::string>& structTypeNames, const std::unordered_set<std::string>& reservedTypeNames,
     bool nonNullObjectRefs) const
@@ -173,21 +310,22 @@ std::string BrickadiaContentIndex::mapSchemaFieldToLuauType(const std::string& t
         return "any";
     }
 
-    auto isKnownBaseType = [&](const std::string& name) -> bool
+    auto knownOrAny = [&](const std::string& typeName, const char* suffix = "") -> std::string
     {
-        return reservedTypeNames.empty() || reservedTypeNames.count(name) > 0;
+        if (auto aliasIt = typeAliasMetas.find(typeName); aliasIt != typeAliasMetas.end() && aliasIt->second.hasRequiredGenericParam)
+            return "any";
+        return (reservedTypeNames.empty() || reservedTypeNames.count(typeName) > 0) ? (typeName + suffix) : "any";
     };
 
     if (ref == "WeaponStateMachine" || ref == "EmoteType")
-        return isKnownBaseType("Asset") ? "Asset?" : "any";
+        return knownOrAny("Asset", "?");
 
     if (type == "classRef" || type == "objectRef")
     {
         const char* suffix = (nonNullObjectRefs && type == "objectRef") ? "" : "?";
-        if (!refType.empty() && isValidLuauFieldIdentifier(refType) && isKnownBaseType(refType))
-            return refType + suffix;
-        const std::string fallback = type == "classRef" ? "Asset" : "Object";
-        return isKnownBaseType(fallback) ? (fallback + suffix) : "any";
+        if (!refType.empty() && isValidLuauFieldIdentifier(refType))
+            return knownOrAny(refType, suffix);
+        return knownOrAny(type == "classRef" ? "Asset" : "Object", suffix);
     }
 
     static const std::unordered_map<std::string_view, std::string_view> kLegacyLowerNames = {
@@ -202,40 +340,26 @@ std::string BrickadiaContentIndex::mapSchemaFieldToLuauType(const std::string& t
     };
     if (auto it = kLegacyLowerNames.find(ref); it != kLegacyLowerNames.end())
     {
-        std::string_view mapped = it->second;
-        const bool nullable = !mapped.empty() && mapped.back() == '?';
+        const std::string_view mapped = it->second;
+        const bool nullable = mapped.back() == '?';
         const std::string base(nullable ? mapped.substr(0, mapped.size() - 1) : mapped);
-        if (isKnownBaseType(base))
-            return std::string(mapped);
-        return "any";
+        return knownOrAny(base, nullable ? "?" : "");
     }
 
     if (externTypeInheritsFrom(ref, "Object"))
-    {
-        if (isKnownBaseType(ref))
-            return nonNullObjectRefs ? ref : (ref + "?");
-        return "any";
-    }
+        return knownOrAny(ref, nonNullObjectRefs ? "" : "?");
 
     if (externTypeInheritsFrom(ref, "Asset"))
-    {
-        if (isKnownBaseType(ref))
-            return ref + "?";
-        return "any";
-    }
+        return knownOrAny(ref, "?");
 
     static const std::unordered_set<std::string_view> kNilableHandleTypes = {
         "Brick", "BrickId", "Component", "EntityId", "PortRef", "Subscription",
     };
     if (kNilableHandleTypes.count(ref) > 0)
-    {
-        if (isKnownBaseType(ref))
-            return ref + "?";
-        return "any";
-    }
+        return knownOrAny(ref, "?");
 
-    if (isValidLuauFieldIdentifier(ref) && isKnownBaseType(ref))
-        return ref;
+    if (isValidLuauFieldIdentifier(ref))
+        return knownOrAny(ref);
 
     return "any";
 }
@@ -248,17 +372,25 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
     refreshExternalIndices(workspaceRoot);
 
     std::unordered_map<std::string, std::unordered_map<std::string, ExtractedDefinition>> defsByKind;
+    size_t totalOverlayDefs = 0;
 
     auto ingestOne = [&](const ExtractedDefinition& def)
     {
-        if (def.kind == "Struct")
+        const std::string targetKind = (def.kind == "Struct") ? std::string("Struct") : resolveRuntimeOverlayKind(def.kind);
+        if (targetKind.empty())
+            return;
+
+        auto& kindMap = defsByKind[targetKind];
+        auto it = kindMap.find(def.id);
+        if (it != kindMap.end())
         {
-            defsByKind["Struct"][def.id] = def;
+            it->second = def;
             return;
         }
-        const std::string regKind = resolveRuntimeOverlayKind(def.kind);
-        if (!regKind.empty())
-            defsByKind[regKind][def.id] = def;
+        if (kindMap.size() >= kMaxDefsPerKind || totalOverlayDefs >= kMaxTotalOverlayDefs)
+            return;
+        kindMap.emplace(def.id, def);
+        ++totalOverlayDefs;
     };
 
     std::vector<std::string> sortedJsonKeys;
@@ -284,20 +416,40 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
     std::vector<std::string> openKeys;
     const std::vector<std::filesystem::path> packagesToScan = collectWorkspacePackages(openKeys);
 
-    // Ingest in reverse BFS order so dependencies are applied before packages that depend on them.
-    for (auto pkgIt = packagesToScan.rbegin(); pkgIt != packagesToScan.rend(); ++pkgIt)
+    // Ingest in dependency-first order so dependent packages override their dependencies,
+    // applying open in-memory files during their owning package's turn.
+    std::unordered_set<std::string> consumedOpenKeys;
+    for (const std::filesystem::path& pkgPath : packagesToScan)
     {
-        const PackageDiskCache& cache = ensurePackageScanned(*pkgIt);
-        std::vector<std::string> fileKeys;
-        fileKeys.reserve(cache.fileDefinitions.size());
+        const PackageDiskCache& cache = ensurePackageScanned(pkgPath);
+        std::vector<std::string> pkgFileKeys;
+        pkgFileKeys.reserve(cache.fileDefinitions.size());
         for (const auto& [fileKey, _] : cache.fileDefinitions)
+            pkgFileKeys.push_back(fileKey);
+
+        if (!cache.isArchive)
         {
-            if (inMemoryFileDefinitions.find(fileKey) == inMemoryFileDefinitions.end())
-                fileKeys.push_back(fileKey);
+            const std::string defineDirKey = normalizePathKey(pkgPath / "define");
+            for (const std::string& openKey : openKeys)
+            {
+                if (cache.fileDefinitions.find(openKey) == cache.fileDefinitions.end() && isPathUnderDirectory(openKey, defineDirKey))
+                    pkgFileKeys.push_back(openKey);
+            }
         }
-        std::sort(fileKeys.begin(), fileKeys.end());
-        for (const std::string& fileKey : fileKeys)
+
+        std::sort(pkgFileKeys.begin(), pkgFileKeys.end());
+        for (const std::string& fileKey : pkgFileKeys)
         {
+            if (!cache.isArchive)
+            {
+                if (auto memIt = inMemoryFileDefinitions.find(fileKey); memIt != inMemoryFileDefinitions.end())
+                {
+                    consumedOpenKeys.insert(fileKey);
+                    for (const ExtractedDefinition& def : memIt->second)
+                        ingestOne(def);
+                    continue;
+                }
+            }
             for (const ExtractedDefinition& def : cache.fileDefinitions.at(fileKey))
                 ingestOne(def);
         }
@@ -305,8 +457,10 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
 
     for (const std::string& fileKey : openKeys)
     {
+        if (consumedOpenKeys.count(fileKey))
+            continue;
         auto pathIt = filePathsByKey.find(fileKey);
-        if (pathIt == filePathsByKey.end() || !isDefineLuauPath(std::filesystem::path(pathIt->second)))
+        if (pathIt == filePathsByKey.end() || !isDefineLuauPath(pathFromUtf8(pathIt->second)))
             continue;
         for (const ExtractedDefinition& def : inMemoryFileDefinitions[fileKey])
             ingestOne(def);
@@ -326,7 +480,10 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
             sortedIds.reserve(defs.size());
             for (const auto& [id, _] : defs)
                 sortedIds.push_back(id);
+            std::sort(sortedIds.begin(), sortedIds.end());
 
+            // Resolve Copy chains to their underlying Derive parent using memoization.
+            std::unordered_map<std::string, std::string> copyParentMemo;
             for (const std::string& id : sortedIds)
             {
                 const ExtractedDefinition& rootDef = defs.at(id);
@@ -343,82 +500,120 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
                 if (rootDef.method != DefMethod::Copy)
                     continue;
 
+                std::vector<std::string> chain;
                 std::unordered_set<std::string> visited{id};
                 std::string cur = rootDef.sourceId;
-                while (visited.insert(cur).second)
+                std::string resolvedParent;
+                while (true)
                 {
+                    if (auto memoIt = copyParentMemo.find(cur); memoIt != copyParentMemo.end())
+                    {
+                        resolvedParent = memoIt->second;
+                        break;
+                    }
+                    if (!visited.insert(cur).second)
+                        break;
                     auto it = defs.find(cur);
                     if (it == defs.end() || it->second.sourceId.empty())
                         break;
                     if (it->second.method == DefMethod::Derive)
                     {
-                        if (it->second.sourceId != id && defs.count(it->second.sourceId))
-                            parentById[id] = it->second.sourceId;
+                        if (defs.count(it->second.sourceId))
+                            resolvedParent = it->second.sourceId;
                         break;
                     }
                     if (it->second.method == DefMethod::Copy)
+                    {
+                        chain.push_back(cur);
                         cur = it->second.sourceId;
+                    }
                     else
+                    {
                         break;
+                    }
                 }
+                for (const std::string& step : chain)
+                    copyParentMemo[step] = resolvedParent;
+                copyParentMemo[id] = resolvedParent;
+                if (!resolvedParent.empty() && resolvedParent != id)
+                    parentById[id] = resolvedParent;
             }
 
-            // Break cycles in parentById so sortedIds is strictly parent-before-child.
+            // Iteratively break cycles in parentById and compute depths so sortedIds is parent-before-child.
             std::unordered_map<std::string, uint8_t> visitState;
             visitState.reserve(sortedIds.size());
             std::unordered_map<std::string, int> depthById;
             depthById.reserve(sortedIds.size());
 
-            std::vector<std::string> lexIds = sortedIds;
-            std::sort(lexIds.begin(), lexIds.end());
-
-            auto computeDepth = [&](auto& self, const std::string& id) -> int
+            std::vector<std::string> stack;
+            for (const std::string& startId : sortedIds)
             {
-                if (auto it = depthById.find(id); it != depthById.end())
-                    return it->second;
+                if (depthById.count(startId))
+                    continue;
 
-                auto pIt = parentById.find(id);
-                if (pIt == parentById.end())
+                stack.clear();
+                std::string cur = startId;
+                while (true)
                 {
-                    visitState[id] = 2;
-                    depthById[id] = 0;
-                    return 0;
+                    if (depthById.count(cur))
+                        break;
+                    visitState[cur] = 1;
+                    stack.push_back(cur);
+
+                    auto pIt = parentById.find(cur);
+                    if (pIt == parentById.end())
+                    {
+                        depthById[cur] = 0;
+                        visitState[cur] = 2;
+                        stack.pop_back();
+                        break;
+                    }
+
+                    const std::string& parentId = pIt->second;
+                    if (visitState[parentId] == 1)
+                    {
+                        parentById.erase(pIt);
+                        depthById[cur] = 0;
+                        visitState[cur] = 2;
+                        stack.pop_back();
+                        break;
+                    }
+                    if (depthById.count(parentId))
+                        break;
+
+                    cur = parentId;
                 }
 
-                visitState[id] = 1;
-                const std::string parentId = pIt->second;
-                if (visitState[parentId] == 1)
+                while (!stack.empty())
                 {
-                    parentById.erase(pIt);
-                    visitState[id] = 2;
-                    depthById[id] = 0;
-                    return 0;
+                    const std::string node = std::move(stack.back());
+                    stack.pop_back();
+                    auto pIt = parentById.find(node);
+                    const int depth = (pIt != parentById.end()) ? (depthById.at(pIt->second) + 1) : 0;
+                    depthById[node] = depth;
+                    visitState[node] = 2;
                 }
+            }
 
-                const int depth = self(self, parentId) + 1;
-                visitState[id] = 2;
-                depthById[id] = depth;
-                return depth;
-            };
+            std::sort(sortedIds.begin(), sortedIds.end(),
+                [&](const std::string& a, const std::string& b)
+                {
+                    const int da = depthById.at(a);
+                    const int db = depthById.at(b);
+                    return da != db ? da < db : a < b;
+                });
 
-            std::vector<std::pair<int, std::string>> keyedIds;
-            keyedIds.reserve(lexIds.size());
-            for (const std::string& id : lexIds)
-                keyedIds.emplace_back(computeDepth(computeDepth, id), id);
-
-            std::sort(keyedIds.begin(), keyedIds.end());
-            sortedIds.clear();
-            for (auto& [_, id] : keyedIds)
-                sortedIds.push_back(std::move(id));
+            std::unordered_map<std::string, std::vector<ExtractedFieldSpec>> ownFieldsCache;
+            ownFieldsCache.reserve(sortedIds.size());
 
             for (const std::string& id : sortedIds)
             {
-                auto own = computeOwnFields(id);
+                const std::vector<ExtractedFieldSpec>& own = getOwnFields(id, ownFieldsCache);
                 auto pIt = parentById.find(id);
                 if (pIt == parentById.end())
                 {
                     declaredFieldsById.emplace(id, own);
-                    accumulatedFieldsById.emplace(id, std::move(own));
+                    accumulatedFieldsById.emplace(id, own);
                     continue;
                 }
 
@@ -435,7 +630,7 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
                     {
                         acc[found->second] = f;
                     }
-                    else
+                    else if (acc.size() < kMaxFieldsPerDef)
                     {
                         byName[f.name] = acc.size();
                         acc.push_back(f);
@@ -456,54 +651,59 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
         }
 
     private:
-        std::vector<ExtractedFieldSpec> computeOwnFields(const std::string& id) const
+        const std::vector<ExtractedFieldSpec>& getOwnFields(
+            const std::string& id, std::unordered_map<std::string, std::vector<ExtractedFieldSpec>>& cache) const
         {
-            const ExtractedDefinition& def = defsById->at(id);
-            if (def.method != DefMethod::Copy || def.sourceId.empty())
-            {
-                std::vector<ExtractedFieldSpec> own;
-                own.reserve(def.fields.size());
-                for (const ExtractedFieldSpec& f : def.fields)
-                {
-                    if (!f.isOverride && isValidLuauFieldIdentifier(f.name))
-                        own.push_back(f);
-                }
-                return own;
-            }
+            if (auto it = cache.find(id); it != cache.end())
+                return it->second;
 
-            std::vector<std::string> copyChain;
+            std::vector<std::string> chain;
             std::unordered_set<std::string> visited;
             std::string cur = id;
             while (visited.insert(cur).second)
             {
+                if (cache.count(cur))
+                    break;
                 auto it = defsById->find(cur);
                 if (it == defsById->end())
                     break;
-                copyChain.push_back(cur);
+                chain.push_back(cur);
                 if (it->second.method == DefMethod::Copy && !it->second.sourceId.empty())
                     cur = it->second.sourceId;
                 else
                     break;
             }
 
-            std::vector<ExtractedFieldSpec> merged;
+            std::vector<ExtractedFieldSpec> acc;
             std::unordered_map<std::string, size_t> byName;
-            for (auto it = copyChain.rbegin(); it != copyChain.rend(); ++it)
+            if (auto cachedBase = cache.find(cur); cachedBase != cache.end())
+            {
+                acc = cachedBase->second;
+                byName.reserve(acc.size());
+                for (size_t i = 0; i < acc.size(); ++i)
+                    byName[acc[i].name] = i;
+            }
+
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it)
             {
                 for (const ExtractedFieldSpec& f : defsById->at(*it).fields)
                 {
                     if (f.isOverride || !isValidLuauFieldIdentifier(f.name))
                         continue;
                     if (auto found = byName.find(f.name); found != byName.end())
-                        merged[found->second] = f;
-                    else
                     {
-                        byName[f.name] = merged.size();
-                        merged.push_back(f);
+                        acc[found->second] = f;
+                    }
+                    else if (acc.size() < kMaxFieldsPerDef)
+                    {
+                        byName[f.name] = acc.size();
+                        acc.push_back(f);
                     }
                 }
+                cache[*it] = acc;
             }
-            return merged;
+
+            return cache.at(id);
         }
     };
 
@@ -520,17 +720,20 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
 
     auto findPhantom = [&](std::string_view returnType) -> std::pair<std::string, std::string>
     {
-        std::string cur(returnType);
-        for (int depth = 0; depth < 16 && !cur.empty() && cur != "Asset" && cur != "Object"; ++depth)
-        {
-            auto it = externTypeMetas.find(cur);
-            if (it == externTypeMetas.end())
-                break;
-            if (!it->second.phantomField.empty())
-                return {it->second.phantomField, it->second.phantomTargetType};
-            cur = it->second.superName;
-        }
-        return {};
+        std::pair<std::string, std::string> found;
+        walkExternTypeChain(externTypeMetas, returnType, /*stopAtRootTypes=*/true,
+            [&](const std::string&, const ExternTypeMeta* meta) -> bool
+            {
+                if (!meta)
+                    return false;
+                if (!meta->phantomField.empty())
+                {
+                    found = {meta->phantomField, meta->phantomTargetType};
+                    return false;
+                }
+                return true;
+            });
+        return found;
     };
 
     std::vector<ActiveRegistry> activeRegistries;
@@ -539,6 +742,8 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
 
     for (const auto& [subName, fallbackType] : runtimeContentRegistries)
     {
+        if (!isValidLuauFieldIdentifier(subName) || !isValidLuauFieldIdentifier(fallbackType))
+            continue;
         if (!reservedTypeNames.empty() && reservedTypeNames.count(fallbackType) == 0)
             continue;
 
@@ -555,6 +760,8 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
         }
         else if (subName == "Component")
         {
+            if (!reservedTypeNames.empty() && reservedTypeNames.count("ScriptComponent") == 0)
+                continue;
             reg.instanceType = "ScriptComponent";
             reg.readOnlyFields = false;
             reg.requireFields = false;
@@ -562,8 +769,10 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
         else
         {
             auto [phantom, target] = findPhantom(fallbackType);
-            if (!phantom.empty() && !target.empty())
+            if (isValidLuauFieldIdentifier(phantom) && isValidLuauFieldIdentifier(target))
             {
+                if (!reservedTypeNames.empty() && reservedTypeNames.count(target) == 0)
+                    continue;
                 reg.phantomField = std::move(phantom);
                 reg.instanceType = std::move(target);
                 reg.readOnlyFields = false;
@@ -626,6 +835,7 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
     out += "-- Auto-generated runtime definitions for active script content with custom fields.\n\n";
 
     std::unordered_set<std::string> usedTypeNames = reservedTypeNames;
+    std::unordered_map<std::string, int> nextSuffixByBase;
     for (const char* primitive : {"any", "unknown", "never", "nil", "boolean", "number", "integer", "string", "thread", "buffer", "userdata", "table", "function", "vector"})
         usedTypeNames.insert(primitive);
     for (const ActiveRegistry& reg : activeRegistries)
@@ -659,30 +869,47 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
         const auto& structHierarchy = structIt->second;
 
         for (const std::string& id : structHierarchy.sortedIds)
-            structTypeNames[id] = allocateRuntimeTypeName(id, /*needsKindType=*/false, leafCounts, usedTypeNames);
+            structTypeNames[id] = allocateRuntimeTypeName(id, /*needsKindType=*/false, leafCounts, usedTypeNames, nextSuffixByBase);
 
+        // Iterative post-order traversal so deeply nested structs cannot overflow the call stack.
         std::unordered_set<std::string> visited;
         std::vector<std::string> emitOrder;
         emitOrder.reserve(structHierarchy.sortedIds.size());
+        std::vector<std::pair<std::string, size_t>> stack;
 
-        auto visitStruct = [&](auto& self, const std::string& id) -> void
+        for (const std::string& rootId : structHierarchy.sortedIds)
         {
-            if (!visited.insert(id).second)
-                return;
-            for (const ExtractedFieldSpec& f : structHierarchy.accumulatedFieldsById.at(id))
+            if (!visited.insert(rootId).second)
+                continue;
+            stack.emplace_back(rootId, 0);
+            while (!stack.empty())
             {
-                const std::string& ref = !f.refType.empty() ? f.refType : f.type;
-                if (structDefsById.count(ref))
-                    self(self, ref);
+                auto& [curId, fieldIdx] = stack.back();
+                const auto& fields = structHierarchy.accumulatedFieldsById.at(curId);
+                bool pushedChild = false;
+                while (fieldIdx < fields.size())
+                {
+                    const ExtractedFieldSpec& f = fields[fieldIdx++];
+                    const std::string& ref = !f.refType.empty() ? f.refType : f.type;
+                    if (structDefsById.count(ref) && visited.insert(ref).second)
+                    {
+                        stack.emplace_back(ref, 0);
+                        pushedChild = true;
+                        break;
+                    }
+                }
+                if (!pushedChild)
+                {
+                    emitOrder.push_back(std::move(curId));
+                    stack.pop_back();
+                }
             }
-            emitOrder.push_back(id);
-        };
-
-        for (const std::string& id : structHierarchy.sortedIds)
-            visitStruct(visitStruct, id);
+        }
 
         for (const std::string& id : emitOrder)
         {
+            if (out.size() >= kMaxOverlayBytes)
+                break;
             out += "export type " + structTypeNames.at(id) + " = {\n";
             for (const ExtractedFieldSpec& f : structHierarchy.accumulatedFieldsById.at(id))
             {
@@ -692,8 +919,14 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
         }
     }
 
-    auto appendNarrowedHook = [&](const RuntimeHookMeta& hook, const std::string& typeName, bool stripSinglePropFilter)
+    auto appendNarrowedHook = [&](const RuntimeHookMeta& hook, const std::string& typeName, bool stripSinglePropFilter,
+                                  std::unordered_set<std::string>* emittedMembers)
     {
+        if (!isValidLuauFieldIdentifier(hook.name) || !isValidLuauFieldIdentifier(hook.eventType))
+            return;
+        if (hook.isOperation && (!isValidLuauFieldIdentifier(hook.guardType) || !isValidLuauFieldIdentifier(hook.interceptType)))
+            return;
+
         std::string filterType = hook.filterType;
         if (stripSinglePropFilter && !filterType.empty())
         {
@@ -701,6 +934,8 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
             if (fIt != typeAliasMetas.end() && fIt->second.tablePropCount <= 1)
                 filterType.clear();
         }
+        if (!filterType.empty() && !isValidLuauFieldIdentifier(filterType))
+            return;
 
         if (!reservedTypeNames.empty())
         {
@@ -712,15 +947,25 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
                 return;
         }
 
-        auto aliasIt = typeAliasMetas.find(hook.eventType);
-        const bool isGeneric = aliasIt != typeAliasMetas.end() && aliasIt->second.hasGenericParam;
+        if (emittedMembers && !emittedMembers->insert(hook.name).second)
+            return;
+
+        auto isGenericAlias = [&](const std::string& aliasName) -> bool
+        {
+            auto it = typeAliasMetas.find(aliasName);
+            return it != typeAliasMetas.end() && it->second.hasGenericParam;
+        };
 
         if (!hook.doc.empty())
         {
             for (std::string_view line : splitLinesView(hook.doc))
             {
                 out += "\t--- ";
-                out.append(line);
+                for (char ch : line)
+                {
+                    if (ch != '\r' && ch != '\0')
+                        out.push_back(ch);
+                }
                 out += "\n";
             }
         }
@@ -729,20 +974,20 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
         {
             out += !filterType.empty() ? "FilteredOperation<" : "Operation<";
             out += hook.guardType;
-            if (isGeneric)
+            if (isGenericAlias(hook.guardType))
                 out += "<" + typeName + ">";
             out += ", " + hook.interceptType;
-            if (isGeneric)
+            if (isGenericAlias(hook.interceptType))
                 out += "<" + typeName + ">";
             out += ", " + hook.eventType;
-            if (isGeneric)
+            if (isGenericAlias(hook.eventType))
                 out += "<" + typeName + ">";
         }
         else
         {
             out += !filterType.empty() ? "FilteredNotification<" : "Notification<";
             out += hook.eventType;
-            if (isGeneric)
+            if (isGenericAlias(hook.eventType))
                 out += "<" + typeName + ">";
         }
         if (!filterType.empty())
@@ -787,9 +1032,12 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
 
         for (const std::string& id : compHierarchy.sortedIds)
         {
+            if (out.size() >= kMaxOverlayBytes)
+                break;
+
             const ExtractedDefinition& def = compDefs.at(id);
             const bool hasKind = !def.isAbstract;
-            const std::string typeName = allocateRuntimeTypeName(id, hasKind, leafCounts, usedTypeNames);
+            const std::string typeName = allocateRuntimeTypeName(id, hasKind, leafCounts, usedTypeNames, nextSuffixByBase);
 
             emitInstanceExternType(compHierarchy, id, typeName, "ScriptComponent", compTypeNames, /*readOnlyFields=*/false);
             compTypeNames[id] = typeName;
@@ -810,14 +1058,18 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
                 out += "\tread inputs: {InputPort<" + typeName + ">}\n";
                 out += "\t--- The type's output port constants, inherited ones included.\n";
                 out += "\tread outputs: {OutputPort<" + typeName + ">}\n";
+                std::unordered_set<std::string> emittedMembers{"Attach", "Get", "inputs", "outputs"};
                 for (const RuntimeHookMeta& hook : componentGlobalHooks)
-                    appendNarrowedHook(hook, typeName, /*stripSinglePropFilter=*/true);
+                    appendNarrowedHook(hook, typeName, /*stripSinglePropFilter=*/true, &emittedMembers);
                 for (const ExtractedFieldSpec& f : compHierarchy.accumulatedFieldsById.at(id))
                 {
-                    if (f.wire == WireMode::Input)
-                        out += "\tread " + f.name + ": InputPort<" + typeName + ">\n";
-                    else if (f.wire == WireMode::Output)
-                        out += "\tread " + f.name + ": OutputPort<" + typeName + ">\n";
+                    if ((f.wire == WireMode::Input || f.wire == WireMode::Output) && emittedMembers.insert(f.name).second)
+                    {
+                        if (f.wire == WireMode::Input)
+                            out += "\tread " + f.name + ": InputPort<" + typeName + ">\n";
+                        else
+                            out += "\tread " + f.name + ": OutputPort<" + typeName + ">\n";
+                    }
                 }
                 out += "end\n\n";
                 compOverloads.emplace_back(id, kindName);
@@ -833,14 +1085,6 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
         if (hIt == hierarchies.end() || hIt->second.sortedIds.empty())
             continue;
 
-        if (!reservedTypeNames.empty())
-        {
-            if (!reg.recordFields && reservedTypeNames.count(reg.instanceType) == 0)
-                continue;
-            if (reservedTypeNames.count(reg.fallbackType) == 0)
-                continue;
-        }
-
         const auto& defs = defsByKind.at(reg.subName);
         const auto& hierarchy = hIt->second;
         auto& outOverloads = overloadsByRegistry[reg.subName];
@@ -850,11 +1094,13 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
 
         for (const std::string& id : hierarchy.sortedIds)
         {
+            if (out.size() >= kMaxOverlayBytes)
+                break;
             if (reg.requireFields && hierarchy.accumulatedFieldsById.at(id).empty())
                 continue;
 
             const ExtractedDefinition& def = defs.at(id);
-            const std::string typeName = allocateRuntimeTypeName(id, hasKindType, leafCounts, usedTypeNames);
+            const std::string typeName = allocateRuntimeTypeName(id, hasKindType, leafCounts, usedTypeNames, nextSuffixByBase);
 
             if (reg.recordFields)
             {
@@ -882,10 +1128,14 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
                 {
                     const std::string kindName = typeName + "Type";
                     out += "declare extern type " + kindName + " extends " + reg.fallbackType + " with\n";
+                    std::unordered_set<std::string> emittedMembers;
                     if (!reg.phantomField.empty())
+                    {
+                        emittedMembers.insert(reg.phantomField);
                         out += "\tread " + reg.phantomField + ": " + typeName + "\n";
+                    }
                     for (const RuntimeHookMeta& hook : hooks)
-                        appendNarrowedHook(hook, typeName, /*stripSinglePropFilter=*/false);
+                        appendNarrowedHook(hook, typeName, /*stripSinglePropFilter=*/false, &emittedMembers);
                     out += "end\n\n";
                     outOverloads.emplace_back(id, kindName);
                 }
@@ -893,7 +1143,8 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
         }
     }
 
-    // Propagate subclass registry overloads (e.g. WeaponType extends ItemType -> Weapon feeds Item).
+    // Propagate strict-subclass registry overloads into a separate map to avoid aliasing/exponential growth.
+    std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> propagatedOverloads;
     for (const ActiveRegistry& child : activeRegistries)
     {
         if (child.subName == "Component")
@@ -904,12 +1155,33 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
 
         for (const ActiveRegistry& parent : activeRegistries)
         {
-            if (parent.subName != child.subName && parent.subName != "Component"
-                && externTypeInheritsFrom(child.fallbackType, parent.fallbackType))
+            if (parent.subName != child.subName && parent.subName != "Component" && child.fallbackType != parent.fallbackType &&
+                externTypeInheritsFrom(child.fallbackType, parent.fallbackType))
             {
-                auto& dst = overloadsByRegistry[parent.subName];
-                dst.insert(dst.end(), childIt->second.begin(), childIt->second.end());
+                auto& dst = propagatedOverloads[parent.subName];
+                for (const auto& entry : childIt->second)
+                {
+                    if (dst.size() >= kMaxOverloadsPerRegistry)
+                        break;
+                    dst.push_back(entry);
+                }
             }
+        }
+    }
+
+    for (auto& [parentName, extra] : propagatedOverloads)
+    {
+        auto& dst = overloadsByRegistry[parentName];
+        std::unordered_set<std::string> seenIds;
+        seenIds.reserve(dst.size());
+        for (const auto& [id, _] : dst)
+            seenIds.insert(id);
+        for (auto& entry : extra)
+        {
+            if (dst.size() >= kMaxOverloadsPerRegistry)
+                break;
+            if (seenIds.insert(entry.first).second)
+                dst.push_back(std::move(entry));
         }
     }
 
@@ -919,8 +1191,9 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
         out += "\tread Get: ";
         if (auto it = overloadsByRegistry.find(reg.subName); it != overloadsByRegistry.end())
         {
-            for (const auto& [id, kindName] : it->second)
-                out += "((id: \"" + escapeLuauStringLiteral(id) + "\") -> " + kindName + "?)\n\t\t& ";
+            const size_t limit = std::min(it->second.size(), kMaxOverloadsPerRegistry);
+            for (size_t i = 0; i < limit; ++i)
+                out += "((id: \"" + escapeLuauStringLiteral(it->second[i].first) + "\") -> " + it->second[i].second + "?)\n\t\t& ";
         }
         out += "((id: string) -> " + reg.fallbackType + "?)\n";
         out += "\tread All: () -> {" + reg.fallbackType + "}\n";

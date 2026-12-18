@@ -15,28 +15,41 @@ using namespace BrickadiaContentInternal;
 namespace
 {
 
-size_t editDistance(std::string_view a, std::string_view b)
+constexpr size_t kMaxEditDistanceLen = 256;
+constexpr size_t kMaxTableOptions = 256;
+constexpr size_t kMaxSuggestionsPerFile = 50;
+
+size_t boundedEditDistance(std::string_view a, std::string_view b, size_t maxDist, std::vector<size_t>& prev, std::vector<size_t>& curr)
 {
     const size_t n = a.size();
     const size_t m = b.size();
+    if (n > kMaxEditDistanceLen || m > kMaxEditDistanceLen)
+        return maxDist + 1;
+    if ((n > m ? n - m : m - n) > maxDist)
+        return maxDist + 1;
     if (n == 0)
         return m;
     if (m == 0)
         return n;
 
-    std::vector<size_t> prev(m + 1);
-    std::vector<size_t> curr(m + 1);
+    prev.resize(m + 1);
+    curr.resize(m + 1);
     for (size_t j = 0; j <= m; ++j)
         prev[j] = j;
 
     for (size_t i = 1; i <= n; ++i)
     {
         curr[0] = i;
+        size_t rowMin = curr[0];
         for (size_t j = 1; j <= m; ++j)
         {
             const size_t cost = (std::tolower(static_cast<unsigned char>(a[i - 1])) == std::tolower(static_cast<unsigned char>(b[j - 1]))) ? 0 : 1;
             curr[j] = std::min({prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost});
+            if (curr[j] < rowMin)
+                rowMin = curr[j];
         }
+        if (rowMin > maxDist)
+            return maxDist + 1;
         std::swap(prev, curr);
     }
     return prev[m];
@@ -44,7 +57,7 @@ size_t editDistance(std::string_view a, std::string_view b)
 
 std::optional<std::string> findClosestMatch(const std::string& input, const std::unordered_set<std::string>& candidates)
 {
-    if (input.empty() || candidates.empty())
+    if (input.empty() || input.size() > kMaxEditDistanceLen || candidates.empty())
         return std::nullopt;
 
     auto splitLeaf = [](std::string_view s) -> std::pair<std::string_view, std::string_view>
@@ -61,13 +74,16 @@ std::optional<std::string> findClosestMatch(const std::string& input, const std:
 
     std::optional<std::string> best;
     size_t bestDist = std::max(maxLeafDist, maxFullDist) + 1;
+    std::vector<size_t> prev;
+    std::vector<size_t> curr;
 
     for (const std::string& candidate : candidates)
     {
         const auto [candPrefix, candLeaf] = splitLeaf(candidate);
         if (!inputPrefix.empty() && inputPrefix == candPrefix)
         {
-            const size_t leafDist = editDistance(inputLeaf, candLeaf);
+            const size_t limit = std::min(maxLeafDist, bestDist);
+            const size_t leafDist = boundedEditDistance(inputLeaf, candLeaf, limit, prev, curr);
             if (leafDist <= maxLeafDist && leafDist < inputLeaf.size() &&
                 (leafDist < bestDist || (leafDist == bestDist && best && candidate < *best)))
             {
@@ -77,7 +93,8 @@ std::optional<std::string> findClosestMatch(const std::string& input, const std:
             continue;
         }
 
-        const size_t fullDist = editDistance(input, candidate);
+        const size_t limit = std::min(maxFullDist, bestDist);
+        const size_t fullDist = boundedEditDistance(input, candidate, limit, prev, curr);
         if (fullDist <= maxFullDist && (fullDist < bestDist || (fullDist == bestDist && best && candidate < *best)))
         {
             bestDist = fullDist;
@@ -90,16 +107,38 @@ std::optional<std::string> findClosestMatch(const std::string& input, const std:
 
 void collectTableOptions(Luau::TypeId ty, std::vector<Luau::TypeId>& out)
 {
-    ty = Luau::follow(ty);
-    if (auto utv = Luau::get<Luau::UnionType>(ty))
+    std::vector<Luau::TypeId> worklist{ty};
+    std::unordered_set<Luau::TypeId> seen;
+    while (!worklist.empty() && out.size() < kMaxTableOptions)
     {
-        for (Luau::TypeId option : utv->options)
-            collectTableOptions(option, out);
+        Luau::TypeId cur = Luau::follow(worklist.back());
+        worklist.pop_back();
+        if (!seen.insert(cur).second)
+            continue;
+
+        if (auto utv = Luau::get<Luau::UnionType>(cur))
+        {
+            for (auto it = utv->options.rbegin(); it != utv->options.rend(); ++it)
+                worklist.push_back(*it);
+        }
+        else if (Luau::get<Luau::TableType>(cur))
+        {
+            out.push_back(cur);
+        }
     }
-    else if (Luau::get<Luau::TableType>(ty))
-    {
-        out.push_back(ty);
-    }
+}
+
+std::optional<std::pair<Luau::ModuleName, Luau::Location>> lookupPropertyLocation(Luau::TypeId baseTy, const std::string& propName)
+{
+    auto props = lookupProp(Luau::follow(baseTy), propName);
+    if (props.size() != 1)
+        return std::nullopt;
+
+    auto defMod = Luau::getDefinitionModuleName(props[0].baseTableTy);
+    auto loc = props[0].property.typeLocation ? props[0].property.typeLocation : props[0].property.location;
+    if (!defMod || !loc)
+        return std::nullopt;
+    return std::make_pair(*defMod, *loc);
 }
 
 std::optional<Luau::TypeId> unwrapOptionalType(Luau::TypeId ty)
@@ -280,23 +319,33 @@ std::vector<Luau::AstNode*> findAstAncestryClosed(const Luau::SourceModule& sour
 } // namespace
 
 std::optional<AssetIdTarget> BrickadiaContentIndex::lookupPropertyTarget(
-    const WorkspaceFolder& workspace, const Luau::ModuleName& moduleName, const Luau::Location& location) const
+    const WorkspaceFolder& workspace, const Luau::ModuleName& moduleName, const Luau::Location& location, PropertyTargetCache* cache) const
 {
-    if (auto it = propertyTargets.find(PropertyKey{moduleName, location}); it != propertyTargets.end())
+    const PropertyKey key{moduleName, location};
+    if (auto it = propertyTargets.find(key); it != propertyTargets.end())
         return it->second;
 
+    if (cache)
+    {
+        if (auto it = cache->find(key); it != cache->end())
+            return it->second;
+    }
+
+    std::optional<AssetIdTarget> result;
     if (auto sourceModule = workspace.frontend.getSourceModule(moduleName); sourceModule && sourceModule->root)
     {
         PropertyTypeFinder finder{location};
         sourceModule->root->visit(&finder);
         if (finder.foundType)
-            return extractAssetIdTarget(finder.foundType, /* allowArray= */ true);
+            result = extractAssetIdTarget(finder.foundType, /* allowArray= */ true);
     }
 
-    return std::nullopt;
+    if (cache)
+        cache->emplace(key, result);
+    return result;
 }
 
-std::optional<Luau::TypeId> BrickadiaContentIndex::resolveExpectedTableType(const WorkspaceFolder& workspace, const Luau::AstExprTable* table,
+std::optional<Luau::TypeId> BrickadiaContentIndex::resolveExpectedTableType(const Luau::AstExprTable* table,
     const std::vector<Luau::AstNode*>& ancestry, size_t tableIndex, const Luau::ModulePtr& module, const Luau::ModulePtr& fallbackModule) const
 {
     if (module)
@@ -318,7 +367,7 @@ std::optional<Luau::TypeId> BrickadiaContentIndex::resolveExpectedTableType(cons
 
     if (auto parentTable = parent->as<Luau::AstExprTable>())
     {
-        auto parentExpected = resolveExpectedTableType(workspace, parentTable, ancestry, tableIndex - 1, module, fallbackModule);
+        auto parentExpected = resolveExpectedTableType(parentTable, ancestry, tableIndex - 1, module, fallbackModule);
         if (!parentExpected)
             return std::nullopt;
 
@@ -432,7 +481,7 @@ std::optional<Luau::TypeId> BrickadiaContentIndex::resolveExpectedTableType(cons
 
 std::optional<AssetIdSite> BrickadiaContentIndex::resolveAssetIdSite(const WorkspaceFolder& workspace, const std::vector<Luau::AstNode*>& ancestry,
     const Luau::AstNode* targetNode, const Luau::SourceModule& sourceModule, const Luau::ModulePtr& module,
-    const Luau::ModulePtr& fallbackModule, const Uri& documentUri) const
+    const Luau::ModulePtr& fallbackModule, const Uri& documentUri, PropertyTargetCache* propCache) const
 {
     if (ancestry.size() < 2)
         return std::nullopt;
@@ -445,18 +494,19 @@ std::optional<AssetIdSite> BrickadiaContentIndex::resolveAssetIdSite(const Works
 
     const Luau::ModulePtr& activeModule = module ? module : fallbackModule;
     Luau::AstNode* parent = ancestry[targetIdx - 1];
-    const bool isDefine = documentUri.scheme == "file" && isDefineLuauPath(std::filesystem::path(documentUri.fsPath()));
+    const bool isDefine = documentUri.scheme == "file" && isDefineLuauPath(pathFromUtf8(documentUri.fsPath()));
 
     auto makeContentSite = [&](const std::string& kind, const std::string& method, size_t argIndex) -> std::optional<AssetIdSite>
     {
         if (method == "Get" && argIndex == 0 && !isDefine)
         {
             if (kind == "Sound")
-                return AssetIdSite{AssetIdTarget{AssetIdCategory::Asset, "SoundBase", "AssetId<SoundBase>", false}, false, std::nullopt};
+                return AssetIdSite{AssetIdTarget{AssetIdCategory::Asset, "SoundBase", "AssetId<SoundBase>", false}, false};
 
             auto defIt = contentKindToDefType.find(kind);
             const bool hasSubtypes = definitionKindSubtypes().find(kind) != definitionKindSubtypes().end();
-            if (defIt == contentKindToDefType.end() && !hasSubtypes)
+            const bool isRuntimeRegistry = runtimeContentRegistries.find(kind) != runtimeContentRegistries.end();
+            if (defIt == contentKindToDefType.end() && !hasSubtypes && !isRuntimeRegistry)
                 return std::nullopt;
 
             const std::string& defTypeName = defIt != contentKindToDefType.end() ? defIt->second : kind;
@@ -468,24 +518,24 @@ std::optional<AssetIdSite> BrickadiaContentIndex::resolveAssetIdSite(const Works
                 /* includeSubtypes= */ hasSubtypes,
                 /* allowNativeNames= */ kind == "GameRule" || kind == "BrickAsset" || kind == "Component",
             };
-            return AssetIdSite{std::move(target), /* isDefinitionSite= */ false, std::nullopt};
+            return AssetIdSite{std::move(target), /* isDefinitionSite= */ false};
         }
 
         auto defIt = contentKindToDefType.find(kind);
         const std::string& defTypeName = defIt != contentKindToDefType.end() ? defIt->second : kind;
         const AssetIdTarget target{AssetIdCategory::Definition, kind, "AssetId<" + defTypeName + ">", false};
         if (method == "Define" && argIndex == 0)
-            return AssetIdSite{target, /* isDefinitionSite= */ true, std::nullopt};
+            return AssetIdSite{target, /* isDefinitionSite= */ true};
         if ((method == "Get" || method == "Remove") && argIndex == 0)
-            return AssetIdSite{target, /* isDefinitionSite= */ false, std::nullopt};
+            return AssetIdSite{target, /* isDefinitionSite= */ false};
         if ((method == "Copy" || method == "Derive") && argIndex == 0)
-            return AssetIdSite{target, /* isDefinitionSite= */ false, std::nullopt};
+            return AssetIdSite{target, /* isDefinitionSite= */ false};
         if ((method == "Copy" || method == "Derive") && argIndex == 1)
-            return AssetIdSite{target, /* isDefinitionSite= */ true, std::nullopt};
+            return AssetIdSite{target, /* isDefinitionSite= */ true};
         if (method == "Redirect" && argIndex == 0)
-            return AssetIdSite{target, /* isDefinitionSite= */ true, std::nullopt};
+            return AssetIdSite{target, /* isDefinitionSite= */ true};
         if (method == "Redirect" && argIndex == 1)
-            return AssetIdSite{target, /* isDefinitionSite= */ false, std::nullopt};
+            return AssetIdSite{target, /* isDefinitionSite= */ false};
         return std::nullopt;
     };
 
@@ -510,7 +560,7 @@ std::optional<AssetIdSite> BrickadiaContentIndex::resolveAssetIdSite(const Works
         {
             if (auto it = globalFunctionParamTargets.find(GlobalParamKey{std::string(funcGlobal->name.value), *argIndex});
                 it != globalFunctionParamTargets.end())
-                return AssetIdSite{it->second, false, std::nullopt};
+                return AssetIdSite{it->second, false};
         }
 
         if (auto indexName = call->func->as<Luau::AstExprIndexName>(); indexName && activeModule)
@@ -532,17 +582,11 @@ std::optional<AssetIdSite> BrickadiaContentIndex::resolveAssetIdSite(const Works
                     }
                 }
 
-                auto props = lookupProp(followedObj, indexName->index.value);
-                if (props.size() == 1)
+                if (auto propLoc = lookupPropertyLocation(followedObj, indexName->index.value))
                 {
-                    auto defMod = Luau::getDefinitionModuleName(props[0].baseTableTy);
-                    auto loc = props[0].property.typeLocation ? props[0].property.typeLocation : props[0].property.location;
-                    if (defMod && loc)
-                    {
-                        if (auto it = propertyFunctionParamTargets.find(PropertyParamKey{*defMod, *loc, *argIndex});
-                            it != propertyFunctionParamTargets.end())
-                            return AssetIdSite{it->second, false, std::nullopt};
-                    }
+                    if (auto it = propertyFunctionParamTargets.find(PropertyParamKey{propLoc->first, propLoc->second, *argIndex});
+                        it != propertyFunctionParamTargets.end())
+                        return AssetIdSite{it->second, false};
                 }
             }
         }
@@ -553,22 +597,17 @@ std::optional<AssetIdSite> BrickadiaContentIndex::resolveAssetIdSite(const Works
     auto resolveTablePropTarget = [&](const Luau::AstExprTable* table, size_t tableIdx, const std::string& fieldName,
                                       bool expectArray) -> std::optional<AssetIdSite>
     {
-        auto expected = resolveExpectedTableType(workspace, table, ancestry, tableIdx, module, fallbackModule);
+        auto expected = resolveExpectedTableType(table, ancestry, tableIdx, module, fallbackModule);
         if (!expected)
             return std::nullopt;
 
         auto tryTable = [&](Luau::TypeId tableTy) -> std::optional<AssetIdTarget>
         {
-            auto props = lookupProp(Luau::follow(tableTy), fieldName);
-            if (props.size() != 1)
+            auto propLoc = lookupPropertyLocation(tableTy, fieldName);
+            if (!propLoc)
                 return std::nullopt;
 
-            auto defMod = Luau::getDefinitionModuleName(props[0].baseTableTy);
-            auto loc = props[0].property.typeLocation ? props[0].property.typeLocation : props[0].property.location;
-            if (!defMod || !loc)
-                return std::nullopt;
-
-            auto target = lookupPropertyTarget(workspace, *defMod, *loc);
+            auto target = lookupPropertyTarget(workspace, propLoc->first, propLoc->second, propCache);
             if (!target || target->isArray != expectArray)
                 return std::nullopt;
             return target;
@@ -577,7 +616,7 @@ std::optional<AssetIdSite> BrickadiaContentIndex::resolveAssetIdSite(const Works
         if (auto matched = matchDiscriminatedTable(*expected, table))
         {
             if (auto target = tryTable(*matched))
-                return AssetIdSite{*target, false, fieldName};
+                return AssetIdSite{*target, false};
             return std::nullopt;
         }
 
@@ -596,7 +635,7 @@ std::optional<AssetIdSite> BrickadiaContentIndex::resolveAssetIdSite(const Works
         }
 
         if (uniqueTarget)
-            return AssetIdSite{*uniqueTarget, false, fieldName};
+            return AssetIdSite{*uniqueTarget, false};
         return std::nullopt;
     };
 
@@ -648,17 +687,10 @@ std::optional<AssetIdSite> BrickadiaContentIndex::resolveAssetIdSite(const Works
             {
                 if (auto objTy = activeModule->astTypes.find(indexName->expr))
                 {
-                    const std::string fieldName(indexName->index.value);
-                    auto props = lookupProp(Luau::follow(*objTy), fieldName);
-                    if (props.size() == 1)
+                    if (auto propLoc = lookupPropertyLocation(*objTy, indexName->index.value))
                     {
-                        auto defMod = Luau::getDefinitionModuleName(props[0].baseTableTy);
-                        auto loc = props[0].property.typeLocation ? props[0].property.typeLocation : props[0].property.location;
-                        if (defMod && loc)
-                        {
-                            if (auto target = lookupPropertyTarget(workspace, *defMod, *loc); target && !target->isArray)
-                                return AssetIdSite{*target, false, fieldName};
-                        }
+                        if (auto target = lookupPropertyTarget(workspace, propLoc->first, propLoc->second, propCache); target && !target->isArray)
+                            return AssetIdSite{*target, false};
                     }
                 }
             }
@@ -674,7 +706,7 @@ std::optional<AssetIdSite> BrickadiaContentIndex::resolveAssetIdSite(const Works
             if (statLocal->values.data[i] == targetNode && statLocal->vars.data[i]->annotation)
             {
                 if (auto target = extractAssetIdTarget(statLocal->vars.data[i]->annotation, /* allowArray= */ false))
-                    return AssetIdSite{*target, false, std::nullopt};
+                    return AssetIdSite{*target, false};
             }
         }
         return std::nullopt;
@@ -683,7 +715,7 @@ std::optional<AssetIdSite> BrickadiaContentIndex::resolveAssetIdSite(const Works
     if (auto assertion = parent->as<Luau::AstExprTypeAssertion>(); assertion && assertion->expr == targetNode)
     {
         if (auto target = extractAssetIdTarget(assertion->annotation, /* allowArray= */ false))
-            return AssetIdSite{*target, false, std::nullopt};
+            return AssetIdSite{*target, false};
     }
 
     return std::nullopt;
@@ -837,6 +869,8 @@ void BrickadiaContentIndex::collectDiagnostics(const WorkspaceFolder& workspace,
         std::vector<lsp::Diagnostic>& diagnostics;
         std::vector<Luau::AstNode*> ancestry;
         std::unordered_map<std::string, VisibleIdSet> visibleCache;
+        PropertyTargetCache propTargetCache;
+        size_t suggestionCount = 0;
 
         DiagnosticVisitor(BrickadiaContentIndex& index, const WorkspaceFolder& workspace, const TextDocument& textDocument,
             const Luau::SourceModule& sourceModule, const Luau::ModulePtr& module, const Uri& uri, std::vector<lsp::Diagnostic>& diagnostics)
@@ -919,7 +953,7 @@ void BrickadiaContentIndex::collectDiagnostics(const WorkspaceFolder& workspace,
                 return false;
 
             ancestry.push_back(str);
-            auto site = index.resolveAssetIdSite(workspace, ancestry, str, sourceModule, module, nullptr, uri);
+            auto site = index.resolveAssetIdSite(workspace, ancestry, str, sourceModule, module, nullptr, uri, &propTargetCache);
             ancestry.pop_back();
 
             if (!site || site->isDefinitionSite)
@@ -942,12 +976,15 @@ void BrickadiaContentIndex::collectDiagnostics(const WorkspaceFolder& workspace,
             if (idNs == "base" && !visible.hasKnownBase)
                 return false;
 
-            const bool isError = idNs.empty() || (!visible.ownPackageId.empty() && idNs == visible.ownPackageId) ||
-                                 (idNs == "base" && visible.hasKnownBase);
+            const bool isError = idNs.empty() || (!visible.ownPackageId.empty() && idNs == visible.ownPackageId) || idNs == "base";
 
             std::string message = "Unknown " + site->target.name + " '" + id + "'";
-            if (auto suggestion = findClosestMatch(id, visible.ids))
-                message += "; did you mean '" + *suggestion + "'?";
+            if (suggestionCount < kMaxSuggestionsPerFile)
+            {
+                ++suggestionCount;
+                if (auto suggestion = findClosestMatch(id, visible.ids))
+                    message += "; did you mean '" + *suggestion + "'?";
+            }
 
             lsp::Diagnostic diag;
             diag.range = {textDocument.convertPosition(str->location.begin), textDocument.convertPosition(str->location.end)};
@@ -988,7 +1025,7 @@ std::optional<lsp::Hover> BrickadiaContentIndex::hoverAssetId(const WorkspaceFol
     else if (!site->isDefinitionSite && !visible.ids.empty())
     {
         content += kDocumentationBreaker;
-        content += "Unknown `" + site->target.name + "` `'" + id + "'`";
+        content += "Unknown " + inlineCode(site->target.name) + " " + inlineCode("'" + id + "'");
     }
 
     return lsp::Hover{{lsp::MarkupKind::Markdown, std::move(content)}};

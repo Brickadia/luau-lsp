@@ -8,6 +8,7 @@
 
 #include "Luau/StringUtils.h"
 #include "Luau/TimeTrace.h"
+#include <filesystem>
 #include <memory>
 #include <unordered_set>
 
@@ -35,9 +36,57 @@ std::optional<Uri> LSPPlatform::resolveToRealPath(const Luau::ModuleName& name) 
     return fileResolver->getUri(name);
 }
 
+bool isPathAllowedForWorkspace(const WorkspaceFileResolver* fileResolver, const Uri& uri)
+{
+    if (uri.scheme != "file")
+        return true;
+
+    if (!uri.authority.empty())
+        return false;
+
+    const std::string pathStr = uri.fsPath();
+    if (Luau::FileUtils::isUncOrDevicePath(pathStr))
+        return false;
+
+    if (!fileResolver || !fileResolver->client || fileResolver->client->workspaceTrusted)
+        return true;
+
+    if (fileResolver->rootUri.scheme != "file" || fileResolver->rootUri.path.empty())
+        return true;
+
+    if (!fileResolver->rootUri.isAncestorOf(uri))
+        return false;
+
+    std::error_code ec;
+#ifdef _WIN32
+    const std::filesystem::path rootFs(Luau::FileUtils::fromUtf8(fileResolver->rootUri.fsPath()));
+    const std::filesystem::path targetFs(Luau::FileUtils::fromUtf8(pathStr));
+#else
+    const std::filesystem::path rootFs(fileResolver->rootUri.fsPath());
+    const std::filesystem::path targetFs(pathStr);
+#endif
+    const std::filesystem::path canonRoot = std::filesystem::weakly_canonical(rootFs, ec);
+    if (ec)
+        return false;
+    const std::filesystem::path canonTarget = std::filesystem::weakly_canonical(targetFs, ec);
+    if (ec)
+        return false;
+#ifdef _WIN32
+    const Uri canonRootUri = Uri::file(Luau::FileUtils::toUtf8(canonRoot.wstring()));
+    const Uri canonTargetUri = Uri::file(Luau::FileUtils::toUtf8(canonTarget.wstring()));
+#else
+    const Uri canonRootUri = Uri::file(canonRoot.string());
+    const Uri canonTargetUri = Uri::file(canonTarget.string());
+#endif
+    return canonRootUri.isAncestorOf(canonTargetUri);
+}
+
 std::optional<std::string> LSPPlatform::readSourceCode(const Luau::ModuleName& name, const Uri& path) const
 {
     LUAU_TIMETRACE_SCOPE("LSPPlatform::readSourceCode", "LSP");
+
+    if (!isPathAllowedForWorkspace(fileResolver, path))
+        return std::nullopt;
 
     if (path.extension() == ".lua" || path.extension() == ".luau")
         return Luau::FileUtils::readFile(path.fsPath());
@@ -157,6 +206,9 @@ std::optional<Luau::ModuleInfo> LSPPlatform::resolveStringRequire(
         fileUri = aliasedPath.value();
     }
 
+    if (!isPathAllowedForWorkspace(fileResolver, fileUri))
+        return std::nullopt;
+
     // Handle "init.luau" files in a directory
     if (fileUri.isDirectory())
         fileUri = fileUri.resolvePath("init");
@@ -166,12 +218,17 @@ std::optional<Luau::ModuleInfo> LSPPlatform::resolveStringRequire(
     {
         auto fileUriWithExtension = fileUri;
         fileUriWithExtension.path = fileUri.path + ".luau";
+        if (!isPathAllowedForWorkspace(fileResolver, fileUriWithExtension))
+            return std::nullopt;
         if (!fileUriWithExtension.exists())
             // fall back to .lua if a module with .luau doesn't exist
             fileUri.path += ".lua";
         else
             fileUri.path = fileUriWithExtension.path;
     }
+
+    if (!isPathAllowedForWorkspace(fileResolver, fileUri))
+        return std::nullopt;
 
     return Luau::ModuleInfo{fileResolver->getModuleName(fileUri)};
 }
