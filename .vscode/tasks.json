@@ -58,7 +58,7 @@
     {
       "id": "binaryPath",
       "type": "pickString",
-      "description": "Path to build folder containing 'luau-lsp'",
+      "description": "Path to build folder containing 'brickadia-luau-lsp'",
       "default": "cmake-build-relwithdebinfo-visual-studio",
       "options": [
         "cmake-build-debug-visual-studio",
@@ -73,8 +73,8 @@
       "id": "binaryName",
       "type": "pickString",
       "description": "Server executable name",
-      "default": "luau-lsp.exe",
-      "options": ["luau-lsp.exe", "luau-lsp"]
+      "default": "brickadia-luau-lsp.exe",
+      "options": ["brickadia-luau-lsp.exe", "brickadia-luau-lsp"]
     }
   ]
 }

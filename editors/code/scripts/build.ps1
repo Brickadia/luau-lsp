@@ -1,6 +1,6 @@
 # Bundles the extension with a pinned esbuild binary, copies in the server, and optionally packs a .vsix, without npm.
 #
-# Usage: pwsh scripts/build.ps1 -Server <path to built luau-lsp executable> [-Package] [-TargetPlatform <vsce platform>] [-Development]
+# Usage: pwsh scripts/build.ps1 -Server <path to built brickadia-luau-lsp executable> [-Package] [-TargetPlatform <vsce platform>] [-Development]
 # Install the result with `code --install-extension <vsix>`.
 
 param(
@@ -58,7 +58,7 @@ $bin = Join-Path $root 'bin'
 if (Test-Path $bin) { Remove-Item -Recurse -Force $bin }
 New-Item -ItemType Directory -Force $bin | Out-Null
 $isTargetWindows = $platform.StartsWith('win32-')
-Copy-Item $Server (Join-Path $bin $(if ($isTargetWindows) { 'server.exe' } else { 'server' })) -Force
+Copy-Item $Server (Join-Path $bin $(if ($isTargetWindows) { 'brickadia-luau-lsp.exe' } else { 'brickadia-luau-lsp' })) -Force
 
 if (-not $Package) { return }
 

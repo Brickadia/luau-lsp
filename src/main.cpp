@@ -64,7 +64,7 @@ int startLanguageServer(const argparse::ArgumentParser& program)
 #endif
         }
 
-        sentry_options_set_release(options, "luau-lsp@" LSP_VERSION);
+        sentry_options_set_release(options, "brickadia-luau-lsp@" LSP_VERSION);
         sentry_init(options);
 #else
         std::cerr << "Ignoring '--enable-crash-reporting' as this server was not built with crash reporting features\n";
@@ -201,7 +201,7 @@ int main(int argc, char** argv)
         return 1;
     };
 
-    argparse::ArgumentParser program("luau-lsp", LSP_VERSION);
+    argparse::ArgumentParser program("brickadia-luau-lsp", LSP_VERSION);
 
     // Global arguments
     argparse::ArgumentParser parent_parser("-", "0.0", argparse::default_arguments::none);

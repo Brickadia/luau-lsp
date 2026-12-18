@@ -12,7 +12,7 @@ You can also download a `.vsix` from [GitHub Releases](https://github.com/Bricka
 
 ### Mods
 
-Launch Brickadia once so it writes `Brickadia.d.luau`, `BrickadiaContent.d.luau`, and `BrickadiaDocs.json` into `Saved/Mods/.types/`. Open your mod folder (or `Saved/Mods`) in VS Code (or point any LSP client / `luau-lsp analyze` at it) and the language server picks them up automatically.
+Launch Brickadia once so it writes `Brickadia.d.luau`, `BrickadiaContent.d.luau`, and `BrickadiaDocs.json` into `Saved/Mods/.types/`. Open your mod folder (or `Saved/Mods`) in VS Code (or point any LSP client / `brickadia-luau-lsp analyze` at it) and the language server picks them up automatically.
 
 - Scripts under `define/` check against `BrickadiaContent.d.luau`.
 - All other scripts check against `Brickadia.d.luau` plus registered content from the workspace, `.brz` dependencies, and `DefaultAssetRedirects.ini`.

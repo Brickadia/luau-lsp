@@ -8,7 +8,7 @@ option(LSP_BUILD_WITH_SENTRY "Build with Sentry (crash reporting)" OFF)
 option(LSP_WERROR "Warnings as errors" ON)
 
 set(LSP_VERSION "1.71.0")
-set(LSP_NAME "Luau")
+set(LSP_NAME "Brickadia Luau")
 
 if (LSP_STATIC_CRT)
     set(LUAU_STATIC_CRT ON)
@@ -200,7 +200,7 @@ target_include_directories(Luau.LanguageServer PUBLIC src/include)
 target_include_directories(Luau.LanguageServer SYSTEM PUBLIC ${EXTERN_INCLUDES})
 target_link_libraries(Luau.LanguageServer PRIVATE Luau.Ast Luau.Analysis Luau.Compiler Luau.VM Luau.CodeGen zstd_dec)
 
-set_target_properties(Luau.LanguageServer.CLI PROPERTIES OUTPUT_NAME luau-lsp)
+set_target_properties(Luau.LanguageServer.CLI PROPERTIES OUTPUT_NAME brickadia-luau-lsp)
 target_compile_options(Luau.LanguageServer.CLI PRIVATE ${LUAU_LSP_OPTIONS})
 target_include_directories(Luau.LanguageServer.CLI PRIVATE src/include)
 target_include_directories(Luau.LanguageServer.CLI SYSTEM PRIVATE ${EXTERN_INCLUDES})

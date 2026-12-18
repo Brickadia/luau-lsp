@@ -20,12 +20,12 @@ jobs:
           - target: win32-x64
             os: windows-latest
             cmake_args: -DLSP_STATIC_CRT=ON
-            binary: build/Release/luau-lsp.exe
+            binary: build/Release/brickadia-luau-lsp.exe
             test_binary: build/Release/Luau.LanguageServer.Test.exe
           - target: linux-x64
             os: ubuntu-22.04
             cmake_args: -DCMAKE_BUILD_TYPE=Release -DLSP_WERROR=OFF
-            binary: build/luau-lsp
+            binary: build/brickadia-luau-lsp
             test_binary: build/Luau.LanguageServer.Test
 
     steps:
@@ -61,6 +61,8 @@ jobs:
         shell: pwsh
         run: |
           & "${{ matrix.test_binary }}" --test-suite=BrickadiaContent
+          & "${{ matrix.test_binary }}" --test-suite=ContentEnvironment
+          & "${{ matrix.test_binary }}" --test-suite=LanguageServer
 
       - name: Pack VSIX
         shell: pwsh
@@ -72,7 +74,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force release-artifacts | Out-Null
           Copy-Item "editors/code/brickadia-luau-*-${{ matrix.target }}.vsix" release-artifacts/
-          Compress-Archive -Path "${{ matrix.binary }}" -DestinationPath "release-artifacts/luau-lsp-${{ matrix.target }}.zip"
+          Compress-Archive -Path "${{ matrix.binary }}" -DestinationPath "release-artifacts/brickadia-luau-lsp-${{ matrix.target }}.zip"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -123,7 +123,7 @@ const resolveServerBinaryPath = async (
   return vscode.Uri.joinPath(
     context.extensionUri,
     "bin",
-    os.platform() === "win32" ? "server.exe" : "server",
+    os.platform() === "win32" ? "brickadia-luau-lsp.exe" : "brickadia-luau-lsp",
   ).fsPath;
 };
 
