@@ -27,6 +27,8 @@ struct Client
     std::unordered_map<std::string, std::string> definitionsFiles{};
     /// Definition files of the content define stage; non-empty switches on the Runtime and Content environments
     std::unordered_map<std::string, std::string> contentDefinitionsFiles{};
+    /// Definition files of terrain generation scripts; non-empty switches on the Terrain environment for scripts under `assets/`
+    std::unordered_map<std::string, std::string> terrainDefinitionsFiles{};
     /// A registered documentation file passed by the client
     std::vector<std::string> documentationFiles{};
     /// Parsed documentation database

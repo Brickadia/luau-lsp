@@ -76,10 +76,12 @@ public:
     }
 };
 
-/// Brickadia's script environments, used once the client provides content definitions: modules in a `define` folder
-/// are content definition scripts, every other module is a runtime script.
+/// Brickadia's script environments, used once the client provides content or terrain definitions: modules in a `define`
+/// folder are content definition scripts, modules under an `assets` folder are terrain scripts, and every other module
+/// is a runtime script.
 inline constexpr const char* RuntimeEnvironment = "Runtime";
 inline constexpr const char* ContentEnvironment = "Content";
+inline constexpr const char* TerrainEnvironment = "Terrain";
 
 struct WorkspaceFileResolver
     : Luau::FileResolver
@@ -109,6 +111,9 @@ public:
 
     // Whether this workspace has Brickadia content define-stage definitions loaded.
     bool hasContentDefinitions = false;
+
+    // Whether this workspace has Brickadia terrain-generation definitions loaded.
+    bool hasTerrainDefinitions = false;
 
     WorkspaceFileResolver()
     {

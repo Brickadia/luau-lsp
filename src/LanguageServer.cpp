@@ -772,6 +772,7 @@ void LanguageServer::onInitialized([[maybe_unused]] const lsp::InitializedParams
         if (oldConfig &&
             (oldConfig->types.definitionFiles != config.types.definitionFiles ||
                 oldConfig->types.contentDefinitionFiles != config.types.contentDefinitionFiles ||
+                oldConfig->types.terrainDefinitionFiles != config.types.terrainDefinitionFiles ||
                 oldConfig->types.disabledGlobals != config.types.disabledGlobals || oldConfig->platform.type != config.platform.type))
         {
             reloadWorkspace(workspace);
@@ -962,7 +963,7 @@ static bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b)
 static bool isAutoDiscoveredDefinitionFilename(std::string_view filename)
 {
     return equalsIgnoreCaseAscii(filename, "Brickadia.d.luau") || equalsIgnoreCaseAscii(filename, "BrickadiaContent.d.luau") ||
-           equalsIgnoreCaseAscii(filename, "Terrain.d.luau");
+           equalsIgnoreCaseAscii(filename, "BrickadiaTerrain.d.luau") || equalsIgnoreCaseAscii(filename, "Terrain.d.luau");
 }
 
 void LanguageServer::reloadWorkspace(const WorkspaceFolderPtr& workspace)
@@ -1095,10 +1096,11 @@ void LanguageServer::onDidChangeWatchedFiles(const lsp::DidChangeWatchedFilesPar
             if (isAutoDef && change.type != lsp::FileChangeType::Changed)
             {
                 auto config = client->getConfiguration(ws->rootUri);
-                auto nextTypes = resolveWorkspaceTypeFiles(
-                    ws->rootUri, client->definitionsFiles, client->contentDefinitionsFiles, client->documentationFiles, config.types, client->workspaceTrusted);
+                auto nextTypes = resolveWorkspaceTypeFiles(ws->rootUri, client->definitionsFiles, client->contentDefinitionsFiles,
+                    client->terrainDefinitionsFiles, client->documentationFiles, config.types, client->workspaceTrusted);
                 if (nextTypes.definitionFiles != ws->resolvedDefinitionsFiles ||
-                    nextTypes.contentDefinitionFiles != ws->resolvedContentDefinitionsFiles)
+                    nextTypes.contentDefinitionFiles != ws->resolvedContentDefinitionsFiles ||
+                    nextTypes.terrainDefinitionFiles != ws->resolvedTerrainDefinitionsFiles)
                 {
                     addUnique(workspacesToReload, ws);
                     continue;
@@ -1114,8 +1116,8 @@ void LanguageServer::onDidChangeWatchedFiles(const lsp::DidChangeWatchedFilesPar
             if (isAutoDocs && change.type != lsp::FileChangeType::Changed)
             {
                 auto config = client->getConfiguration(ws->rootUri);
-                auto nextTypes = resolveWorkspaceTypeFiles(
-                    ws->rootUri, client->definitionsFiles, client->contentDefinitionsFiles, client->documentationFiles, config.types, client->workspaceTrusted);
+                auto nextTypes = resolveWorkspaceTypeFiles(ws->rootUri, client->definitionsFiles, client->contentDefinitionsFiles,
+                    client->terrainDefinitionsFiles, client->documentationFiles, config.types, client->workspaceTrusted);
                 if (nextTypes.documentationFiles != ws->resolvedDocumentationFiles)
                     addUnique(workspacesToReloadDocs, ws);
             }

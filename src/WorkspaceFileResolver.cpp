@@ -610,17 +610,34 @@ std::optional<std::string> WorkspaceFileResolver::getEnvironmentForModule(const 
         return "LSPPlugin";
 
     const bool hasContentDefs = hasContentDefinitions;
-    if (!hasContentDefs && runtimeEnvironmentOverride.empty())
+    const bool hasTerrainDefs = hasTerrainDefinitions;
+    if (!hasContentDefs && !hasTerrainDefs && runtimeEnvironmentOverride.empty())
         return std::nullopt;
 
-    if (hasContentDefs)
+    if (hasContentDefs || hasTerrainDefs)
     {
         auto uri = getUri(name);
         if (uri.scheme == "file")
         {
-            for (const auto& segment : std::filesystem::path(uri.fsPath()).parent_path())
-                if (segment == "define")
-                    return ContentEnvironment;
+            const std::filesystem::path parentPath = std::filesystem::path(uri.fsPath()).parent_path();
+            std::vector<std::filesystem::path> segments(parentPath.begin(), parentPath.end());
+            for (auto it = segments.rbegin(); it != segments.rend(); ++it)
+            {
+                if (*it == "define")
+                {
+                    if (hasContentDefs)
+                        return ContentEnvironment;
+                    break;
+                }
+                if (*it == "assets")
+                {
+                    if (hasTerrainDefs)
+                        return TerrainEnvironment;
+                    break;
+                }
+                if (*it == "server" || *it == "client" || *it == "gamemode")
+                    break;
+            }
         }
     }
 

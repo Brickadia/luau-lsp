@@ -18,6 +18,8 @@ struct ClientTypesConfiguration
     /// Definition files of Brickadia's content define stage. When set, scripts in a `define` folder check against these and every other
     /// script against definitionFiles, each in its own environment.
     std::unordered_map<std::string, std::string> contentDefinitionFiles{};
+    /// Definition files of Brickadia's terrain generation scripts. When set, scripts under an `assets` folder check against these in their own environment.
+    std::unordered_map<std::string, std::string> terrainDefinitionFiles{};
     /// Paths to documentation database JSON files
     std::vector<std::string> documentationFiles{};
     /// A list of globals to remove from the global scope. Accepts full libraries or particular functions (e.g., `table` or `table.clone`)
@@ -26,7 +28,8 @@ struct ClientTypesConfiguration
     inline bool operator==(const ClientTypesConfiguration& rhs) const
     {
         return definitionFiles == rhs.definitionFiles && contentDefinitionFiles == rhs.contentDefinitionFiles &&
-               documentationFiles == rhs.documentationFiles && disabledGlobals == rhs.disabledGlobals;
+               terrainDefinitionFiles == rhs.terrainDefinitionFiles && documentationFiles == rhs.documentationFiles &&
+               disabledGlobals == rhs.disabledGlobals;
     }
 
     inline bool operator!=(const ClientTypesConfiguration& rhs) const
@@ -35,7 +38,7 @@ struct ClientTypesConfiguration
     }
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
-    ClientTypesConfiguration, definitionFiles, contentDefinitionFiles, documentationFiles, disabledGlobals)
+    ClientTypesConfiguration, definitionFiles, contentDefinitionFiles, terrainDefinitionFiles, documentationFiles, disabledGlobals)
 
 enum struct InlayHintsParameterNamesConfig
 {

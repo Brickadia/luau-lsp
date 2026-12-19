@@ -199,6 +199,8 @@ void applySettings(const std::string& settingsContents, CliClient& client)
         client.definitionsFiles.insert(pair);
     for (const auto& pair : client.globalConfig.types.contentDefinitionFiles)
         client.contentDefinitionsFiles.insert(pair);
+    for (const auto& pair : client.globalConfig.types.terrainDefinitionFiles)
+        client.terrainDefinitionsFiles.insert(pair);
     for (const auto& doc : client.globalConfig.types.documentationFiles)
         client.documentationFiles.push_back(doc);
 
@@ -280,6 +282,8 @@ int startAnalyze(const argparse::ArgumentParser& program)
         client.definitionsFiles.insert_or_assign(key, value);
     for (const auto& [key, value] : processDefinitionsFilePaths(program, "--content-definitions"))
         client.contentDefinitionsFiles.insert_or_assign(key, value);
+    for (const auto& [key, value] : processDefinitionsFilePaths(program, "--terrain-definitions"))
+        client.terrainDefinitionsFiles.insert_or_assign(key, value);
 
     auto filesArg = program.present<std::vector<std::string>>("files");
     if (!filesArg || filesArg->empty())

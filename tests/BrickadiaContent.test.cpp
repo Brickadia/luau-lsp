@@ -2015,9 +2015,10 @@ TEST_CASE("security_workspace_trust_and_config_luau")
 
         ClientTypesConfiguration cfgTypes;
         cfgTypes.definitionFiles["@local"] = "relative.d.luau";
-        auto resolved = resolveWorkspaceTypeFiles(f.workspace->rootUri, {}, {}, {}, cfgTypes, /* workspaceTrusted= */ false);
+        auto resolved = resolveWorkspaceTypeFiles(f.workspace->rootUri, {}, {}, {}, {}, cfgTypes, /* workspaceTrusted= */ false);
         CHECK(resolved.definitionFiles.empty());
         CHECK(resolved.contentDefinitionFiles.empty());
+        CHECK(resolved.terrainDefinitionFiles.empty());
         CHECK(resolved.documentationFiles.empty());
 
         // .config.luau with infinite loop is skipped when untrusted.
@@ -2138,11 +2139,13 @@ TEST_CASE("security_final_review_hardening")
         ClientTypesConfiguration cfgTypes;
         cfgTypes.definitionFiles["@unc"] = R"(\\127.0.0.1\share\evil.d.luau)";
         cfgTypes.definitionFiles["@mixed"] = R"(\/127.0.0.1\share\evil.d.luau)";
+        cfgTypes.terrainDefinitionFiles["@unc_terrain"] = R"(\\127.0.0.1\share\evil_terrain.d.luau)";
         cfgTypes.documentationFiles.push_back(R"(\\127.0.0.1\share\docs.json)");
         cfgTypes.documentationFiles.push_back(R"(/\127.0.0.1\share\docs.json)");
-        auto resolved = resolveWorkspaceTypeFiles(f.workspace->rootUri, {}, {}, {}, cfgTypes, /* workspaceTrusted= */ true);
+        auto resolved = resolveWorkspaceTypeFiles(f.workspace->rootUri, {}, {}, {}, {}, cfgTypes, /* workspaceTrusted= */ true);
         CHECK(resolved.definitionFiles.count("@unc") == 0);
         CHECK(resolved.definitionFiles.count("@mixed") == 0);
+        CHECK(resolved.terrainDefinitionFiles.count("@unc_terrain") == 0);
         for (const auto& doc : resolved.documentationFiles)
             CHECK(!Luau::FileUtils::isUncOrDevicePath(doc));
     }

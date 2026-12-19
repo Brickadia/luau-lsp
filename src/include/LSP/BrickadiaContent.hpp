@@ -314,6 +314,7 @@ struct BrickadiaResolvedTypes
 {
     std::unordered_map<std::string, std::string> definitionFiles;
     std::unordered_map<std::string, std::string> contentDefinitionFiles;
+    std::unordered_map<std::string, std::string> terrainDefinitionFiles;
     std::vector<std::string> documentationFiles;
 };
 
@@ -326,6 +327,7 @@ BrickadiaResolvedTypes resolveWorkspaceTypeFiles(
     const Uri& rootUri,
     const std::unordered_map<std::string, std::string>& cliDefinitions,
     const std::unordered_map<std::string, std::string>& cliContentDefinitions,
+    const std::unordered_map<std::string, std::string>& cliTerrainDefinitions,
     const std::vector<std::string>& cliDocumentationFiles,
     const ClientTypesConfiguration& configTypes,
     bool workspaceTrusted = true);

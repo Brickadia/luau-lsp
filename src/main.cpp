@@ -90,6 +90,7 @@ int startLanguageServer(const argparse::ArgumentParser& program)
 
     auto definitionsFiles = processDefinitionsFilePaths(program);
     auto contentDefinitionsFiles = processDefinitionsFilePaths(program, "--content-definitions");
+    auto terrainDefinitionsFiles = processDefinitionsFilePaths(program, "--terrain-definitions");
     auto documentationFiles = program.get<std::vector<std::string>>("--docs");
     auto baseLuaurc = program.present<std::string>("--base-luaurc");
     auto transportPipeFile = program.present<std::string>("--pipe");
@@ -143,6 +144,7 @@ int startLanguageServer(const argparse::ArgumentParser& program)
     LSPClient client{std::move(transport)};
     client.definitionsFiles = definitionsFiles;
     client.contentDefinitionsFiles = contentDefinitionsFiles;
+    client.terrainDefinitionsFiles = terrainDefinitionsFiles;
     client.documentationFiles = documentationFiles;
 
     // Parse LSP Settings
@@ -252,6 +254,11 @@ int main(int argc, char** argv)
         .default_value<std::vector<std::string>>({})
         .append()
         .metavar("@NAME=PATH");
+    analyze_command.add_argument("--terrain-definitions")
+        .help("A path to a definitions file of Brickadia's terrain generation scripts, used for scripts under an assets folder")
+        .default_value<std::vector<std::string>>({})
+        .append()
+        .metavar("@NAME=PATH");
     analyze_command.add_argument("--ignore")
         .help("file glob pattern for ignoring error outputs")
         .default_value<std::vector<std::string>>({})
@@ -275,6 +282,11 @@ int main(int argc, char** argv)
         .metavar("@NAME=PATH");
     lsp_command.add_argument("--content-definitions")
         .help("path to a definitions file of Brickadia's content define stage, used for scripts in a define folder")
+        .default_value<std::vector<std::string>>({})
+        .append()
+        .metavar("@NAME=PATH");
+    lsp_command.add_argument("--terrain-definitions")
+        .help("path to a definitions file of Brickadia's terrain generation scripts, used for scripts under an assets folder")
         .default_value<std::vector<std::string>>({})
         .append()
         .metavar("@NAME=PATH");

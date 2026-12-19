@@ -340,7 +340,7 @@ static Uri resolveFileUri(const Uri& rootUri, const std::string& file)
 
 bool WorkspaceFolder::isDefinitionFile(const Uri& path, const std::optional<ClientConfiguration>& givenConfig) const
 {
-    for (const auto* files : {&resolvedDefinitionsFiles, &resolvedContentDefinitionsFiles})
+    for (const auto* files : {&resolvedDefinitionsFiles, &resolvedContentDefinitionsFiles, &resolvedTerrainDefinitionsFiles})
     {
         for (const auto& [_, file] : *files)
         {
@@ -350,7 +350,7 @@ bool WorkspaceFolder::isDefinitionFile(const Uri& path, const std::optional<Clie
     }
 
     auto config = givenConfig ? *givenConfig : client->getConfiguration(rootUri);
-    for (const auto* files : {&config.types.definitionFiles, &config.types.contentDefinitionFiles})
+    for (const auto* files : {&config.types.definitionFiles, &config.types.contentDefinitionFiles, &config.types.terrainDefinitionFiles})
     {
         for (const auto& [_, file] : *files)
         {
@@ -400,6 +400,7 @@ void WorkspaceFolder::reloadDocumentation(const ClientConfiguration& configurati
         rootUri,
         client ? client->definitionsFiles : std::unordered_map<std::string, std::string>{},
         client ? client->contentDefinitionsFiles : std::unordered_map<std::string, std::string>{},
+        client ? client->terrainDefinitionsFiles : std::unordered_map<std::string, std::string>{},
         client ? client->documentationFiles : std::vector<std::string>{},
         configuration.types,
         !client || client->workspaceTrusted);
@@ -450,6 +451,8 @@ std::vector<std::pair<Uri, std::string>> WorkspaceFolder::getExternalWatchTarget
     for (const auto& [_, file] : resolvedDefinitionsFiles)
         maybeWatchFile(file, true);
     for (const auto& [_, file] : resolvedContentDefinitionsFiles)
+        maybeWatchFile(file, true);
+    for (const auto& [_, file] : resolvedTerrainDefinitionsFiles)
         maybeWatchFile(file, true);
     for (const auto& file : resolvedDocumentationFiles)
         maybeWatchFile(file, false);
@@ -760,12 +763,21 @@ void WorkspaceFolder::registerTypes(const std::vector<std::string>& disabledGlob
         resolvedDefinitionsFiles.begin(), resolvedDefinitionsFiles.end()};
     std::sort(definitionsFilesToProcess.begin(), definitionsFilesToProcess.end());
 
-    // Split runtime and define-stage globals into separate environments.
-    if (!resolvedContentDefinitionsFiles.empty())
+    // Split runtime, define-stage, and terrain globals into separate environments.
+    const bool useSplitEnvironments = !resolvedContentDefinitionsFiles.empty() || !resolvedTerrainDefinitionsFiles.empty();
+    if (useSplitEnvironments)
     {
         registerEnvironment(RuntimeEnvironment, resolvedDefinitionsFiles, {});
-        registerEnvironment(ContentEnvironment, resolvedContentDefinitionsFiles,
-            {"buffer", "collectgarbage", "coroutine", "debug", "gcinfo", "getfenv", "loadstring", "os", "setfenv", "vector"});
+        if (!resolvedContentDefinitionsFiles.empty())
+        {
+            registerEnvironment(ContentEnvironment, resolvedContentDefinitionsFiles,
+                {"buffer", "collectgarbage", "coroutine", "debug", "gcinfo", "getfenv", "loadstring", "os", "setfenv", "vector"});
+        }
+        if (!resolvedTerrainDefinitionsFiles.empty())
+        {
+            registerEnvironment(TerrainEnvironment, resolvedTerrainDefinitionsFiles,
+                {"collectgarbage", "coroutine", "debug", "gcinfo", "getfenv", "loadstring", "newproxy", "os", "setfenv", "utf8", "vector"});
+        }
         definitionsFilesToProcess.clear();
     }
 
@@ -818,7 +830,7 @@ void WorkspaceFolder::registerTypes(const std::vector<std::string>& disabledGlob
         Luau::freeze(frontend.globalsForAutocomplete.globalTypes);
 
     Luau::ScopePtr runtimeBaseScope =
-        !resolvedContentDefinitionsFiles.empty() ? frontend.getEnvironmentScope(RuntimeEnvironment) : frontend.globals.globalScope;
+        useSplitEnvironments ? frontend.getEnvironmentScope(RuntimeEnvironment) : frontend.globals.globalScope;
     const auto contentName = frontend.globals.globalNames.names->get("Content");
     hasBrickadiaRuntimeDefs =
         runtimeBaseScope && runtimeBaseScope->lookupType("ScriptComponent").has_value() && contentName.value && runtimeBaseScope->lookup(contentName).has_value();
@@ -1000,7 +1012,9 @@ void WorkspaceFolder::refreshRuntimeContentOverlay()
         return;
 
     Luau::ScopePtr baseScope =
-        !resolvedContentDefinitionsFiles.empty() ? frontend.getEnvironmentScope(RuntimeEnvironment) : frontend.globals.globalScope;
+        (!resolvedContentDefinitionsFiles.empty() || !resolvedTerrainDefinitionsFiles.empty())
+            ? frontend.getEnvironmentScope(RuntimeEnvironment)
+            : frontend.globals.globalScope;
 
     std::string overlay = brickadiaContent.buildRuntimeOverlayDefinitions(runtimeReservedTypeNames);
     if (overlay == lastRuntimeOverlaySource)
@@ -1013,7 +1027,7 @@ void WorkspaceFolder::refreshRuntimeContentOverlay()
         for (const auto& [modName, sourceNode] : frontend.sourceNodes)
         {
             const auto env = fileResolver.getEnvironmentForModule(modName);
-            if (env != ContentEnvironment && env != "LSPPlugin")
+            if (env != ContentEnvironment && env != TerrainEnvironment && env != "LSPPlugin")
             {
                 frontend.moduleResolver.eraseModule(modName);
                 frontend.moduleResolverForAutocomplete.eraseModule(modName);
@@ -1121,17 +1135,22 @@ void WorkspaceFolder::setupWithConfiguration(const ClientConfiguration& configur
             rootUri,
             client ? client->definitionsFiles : std::unordered_map<std::string, std::string>{},
             client ? client->contentDefinitionsFiles : std::unordered_map<std::string, std::string>{},
+            client ? client->terrainDefinitionsFiles : std::unordered_map<std::string, std::string>{},
             client ? client->documentationFiles : std::vector<std::string>{},
             configuration.types,
             workspaceTrusted);
         resolvedDefinitionsFiles = std::move(resolvedTypes.definitionFiles);
         resolvedContentDefinitionsFiles = std::move(resolvedTypes.contentDefinitionFiles);
+        resolvedTerrainDefinitionsFiles = std::move(resolvedTypes.terrainDefinitionFiles);
         resolvedDocumentationFiles = std::move(resolvedTypes.documentationFiles);
         fileResolver.hasContentDefinitions = !resolvedContentDefinitionsFiles.empty();
+        fileResolver.hasTerrainDefinitions = !resolvedTerrainDefinitionsFiles.empty();
 
         brickadiaContent.setWorkspaceRoot(rootUri);
         brickadiaContent.setWorkspaceTrusted(workspaceTrusted);
         for (const auto& [_, file] : resolvedContentDefinitionsFiles)
+            brickadiaContent.addDefinitionsFilePath(resolvePath(file));
+        for (const auto& [_, file] : resolvedTerrainDefinitionsFiles)
             brickadiaContent.addDefinitionsFilePath(resolvePath(file));
         for (const auto& [_, file] : resolvedDefinitionsFiles)
             brickadiaContent.addDefinitionsFilePath(resolvePath(file));

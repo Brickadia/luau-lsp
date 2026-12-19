@@ -1018,6 +1018,7 @@ bool isBrickadiaWorkspace(const std::filesystem::path& startDir)
     return discoverTerrainDefinitionFile(startDir).has_value() ||
            discoverBrickadiaDefinitionFile(startDir, "Brickadia.d.luau").has_value() ||
            discoverBrickadiaDefinitionFile(startDir, "BrickadiaContent.d.luau").has_value() ||
+           discoverBrickadiaDefinitionFile(startDir, "BrickadiaTerrain.d.luau").has_value() ||
            discoverBrickadiaDefinitionFile(startDir, "BrickadiaDocs.json").has_value() ||
            hasBrickadiaManifest(startDir);
 }
@@ -1051,6 +1052,7 @@ BrickadiaResolvedTypes resolveWorkspaceTypeFiles(
     const Uri& rootUri,
     const std::unordered_map<std::string, std::string>& cliDefinitions,
     const std::unordered_map<std::string, std::string>& cliContentDefinitions,
+    const std::unordered_map<std::string, std::string>& cliTerrainDefinitions,
     const std::vector<std::string>& cliDocumentationFiles,
     const ClientTypesConfiguration& configTypes,
     bool workspaceTrusted)
@@ -1074,6 +1076,15 @@ BrickadiaResolvedTypes resolveWorkspaceTypeFiles(
     }
     for (const auto& [pkg, file] : cliContentDefinitions)
         result.contentDefinitionFiles.insert_or_assign(normalizeDefinitionPackageName(pkg), resolvePath(file));
+
+    for (const auto& [pkg, file] : configTypes.terrainDefinitionFiles)
+    {
+        std::string resolved = resolveWorkspaceFilePath(rootUri, file, workspaceTrusted);
+        if (!resolved.empty())
+            result.terrainDefinitionFiles.insert_or_assign(normalizeDefinitionPackageName(pkg), std::move(resolved));
+    }
+    for (const auto& [pkg, file] : cliTerrainDefinitions)
+        result.terrainDefinitionFiles.insert_or_assign(normalizeDefinitionPackageName(pkg), resolvePath(file));
 
     auto appendUniqueDoc = [&](const std::string& resolved)
     {
@@ -1120,6 +1131,12 @@ BrickadiaResolvedTypes resolveWorkspaceTypeFiles(
     {
         if (auto discovered = discoverBrickadiaDefinitionFile(rootDir, "BrickadiaContent.d.luau"))
             result.contentDefinitionFiles.emplace("@content", pathToUtf8(*discovered));
+    }
+
+    if (result.terrainDefinitionFiles.empty() && !isTerrainWorkspace && cliDefinitions.empty() && hasRootDir)
+    {
+        if (auto discovered = discoverBrickadiaDefinitionFile(rootDir, "BrickadiaTerrain.d.luau"))
+            result.terrainDefinitionFiles.emplace("@terrain", pathToUtf8(*discovered));
     }
 
     if (result.documentationFiles.empty() && hasRootDir)

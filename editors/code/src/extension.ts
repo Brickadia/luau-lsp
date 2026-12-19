@@ -163,6 +163,9 @@ const shouldActivateForWorkspace = async (
       Object.keys(
         typesConfig.get<Record<string, string>>("contentDefinitionFiles") ?? {},
       ).length > 0 ||
+      Object.keys(
+        typesConfig.get<Record<string, string>>("terrainDefinitionFiles") ?? {},
+      ).length > 0 ||
       (typesConfig.get<string[]>("documentationFiles") ?? []).length > 0
     );
   };

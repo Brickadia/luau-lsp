@@ -46,6 +46,7 @@ public:
     Luau::DocumentationDatabase documentation{};
     std::unordered_map<std::string, std::string> resolvedDefinitionsFiles{};
     std::unordered_map<std::string, std::string> resolvedContentDefinitionsFiles{};
+    std::unordered_map<std::string, std::string> resolvedTerrainDefinitionsFiles{};
     std::vector<std::string> resolvedDocumentationFiles{};
 
     /// Whether this workspace folder has received configuration data.

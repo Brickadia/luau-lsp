@@ -323,6 +323,15 @@
           },
           "scope": "resource"
         },
+        "brickadia-luau.types.terrainDefinitionFiles": {
+          "markdownDescription": "Map of package names to terrain-generation type definition files (`BrickadiaTerrain.d.luau`). Used for scripts under `assets/`.",
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "scope": "resource"
+        },
         "brickadia-luau.types.documentationFiles": {
           "markdownDescription": "Paths to documentation JSON files. Auto-discovers `BrickadiaDocs.json` when empty.",
           "type": "array",
