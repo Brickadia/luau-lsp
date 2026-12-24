@@ -22,6 +22,8 @@ import {
   registerComputeCompilerRemarks,
 } from "./bytecode";
 
+import { LinkColors } from "./linkColors";
+
 import { onTypeFormattingMiddleware } from "./onTypeFormattingMiddleware";
 
 import { registerViewInternalSource } from "./internalSource";
@@ -29,6 +31,7 @@ import { registerViewInternalSource } from "./internalSource";
 import * as utils from "./utils";
 
 let client: LanguageClient | undefined = undefined;
+let linkColors: LinkColors;
 const clientDisposables: vscode.Disposable[] = [];
 let startInFlight: Promise<void> | undefined = undefined;
 let restartQueued = false;
@@ -419,6 +422,17 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
     errorHandler: new ClientErrorHandler(4),
     middleware: {
       provideOnTypeFormattingEdits: onTypeFormattingMiddleware,
+      provideDocumentSemanticTokens: async (document, token, next) => {
+        const version = document.version;
+        const tokens = await next(document, token);
+        const legend =
+          client?.initializeResult?.capabilities.semanticTokensProvider?.legend;
+        // If the text has changed since, VS Code asks again
+        if (tokens && legend && document.version === version) {
+          linkColors.update(document, tokens, legend.tokenTypes);
+        }
+        return tokens;
+      },
     },
   };
 
@@ -470,6 +484,7 @@ const startLanguageServer = async (context: vscode.ExtensionContext) => {
 
 export async function activate(context: vscode.ExtensionContext) {
   console.log("Brickadia Luau activated");
+  linkColors = new LinkColors(context);
 
   context.subscriptions.push(
     vscode.commands.registerCommand("brickadia-luau.reloadServer", async () => {

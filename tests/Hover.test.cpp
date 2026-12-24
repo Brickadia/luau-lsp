@@ -1476,6 +1476,125 @@ TEST_CASE_FIXTURE(Fixture, "hover_resolves_nested_table_definition_documentation
     CHECK(result->contents.value.find("Bright red.") != std::string::npos);
 }
 
+TEST_CASE_FIXTURE(Fixture, "hovering_a_type_in_backticks_in_a_comment_shows_its_definition")
+{
+    auto [source, marker] = sourceWithMarker(R"(
+        --- Documentation of Foo
+        type Foo = { x: number }
+
+        -- Reads a `F|oo` from text
+        local x = 1
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    REQUIRE(result);
+    CHECK_NE(result->contents.value.find("type Foo = {"), std::string::npos);
+    CHECK_NE(result->contents.value.find("x: number"), std::string::npos);
+    CHECK_NE(result->contents.value.find("Documentation of Foo"), std::string::npos);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_a_prefixed_type_in_a_comment_shows_the_required_type")
+{
+    newDocument("required.luau", R"(
+        --- Documentation of Foo
+        export type Foo = { x: number }
+        return {}
+    )");
+
+    auto [source, marker] = sourceWithMarker(R"(
+        -- Uses `Required.F|oo`
+        local Required = require("./required.luau")
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    REQUIRE(result);
+    CHECK_NE(result->contents.value.find("type Required.Foo = {"), std::string::npos);
+    CHECK_NE(result->contents.value.find("Documentation of Foo"), std::string::npos);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_an_unprefixed_type_in_a_comment_finds_it_in_required_modules")
+{
+    newDocument("required.luau", R"(
+        --- Documentation of Foo
+        export type Foo = { x: number }
+        return {}
+    )");
+
+    auto [source, marker] = sourceWithMarker(R"(
+        -- Uses `F|oo`
+        local Required = require("./required.luau")
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    REQUIRE(result);
+    CHECK_NE(result->contents.value.find("type Required.Foo = {"), std::string::npos);
+    CHECK_NE(result->contents.value.find("Documentation of Foo"), std::string::npos);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_an_unprefixed_type_in_a_comment_ignores_ambiguous_types")
+{
+    newDocument("required.luau", R"(
+        --- Documentation of Foo
+        export type Foo = { x: number }
+        return {}
+    )");
+
+    newDocument("other.luau", R"(
+        --- Documentation of Foo
+        export type Foo = { x: number }
+        return {}
+    )");
+
+    auto [source, marker] = sourceWithMarker(R"(
+        -- Uses `F|oo`
+        local Required = require("./required.luau")
+        local Other = require("./other.luau")
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    CHECK_FALSE(result);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_a_type_in_a_block_comment_shows_its_definition")
+{
+    auto [source, marker] = sourceWithMarker(R"(
+        type Foo = { x: number }
+        --[[
+            First `line`
+            Reads a `F|oo`
+        ]]
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    REQUIRE(result);
+    CHECK_NE(result->contents.value.find("type Foo = {"), std::string::npos);
+}
+
 TEST_CASE_FIXTURE(Fixture, "variable_that_holds_a_module_shows_the_comment_at_the_top_of_the_module")
 {
     const std::string code = "local Module = { x = 1 }\nreturn Module\n";
@@ -1521,6 +1640,30 @@ TEST_CASE_FIXTURE(Fixture, "variable_that_holds_a_module_shows_the_comment_at_th
     CHECK_EQ(contents.find("-- Module"), std::string::npos);
 }
 
+TEST_CASE_FIXTURE(Fixture, "path_of_a_script_in_a_comment_shows_the_comment_at_the_top_of_the_script")
+{
+    tempDir.write_child("define/described.luau", "--!strict\n\n-- Defines `Foo`.\n\ntype Foo = number\nreturn {}\n");
+    tempDir.write_child("define/plain.luau", "return {}\n");
+    tempDir.write_child("define/broken.luau", "-- Broken.\n\nlocal = \n");
+    tempDir.write_child("define/types.d.luau", "-- Types.\n\ndeclare x: number\n");
+    auto hover = [&](const std::string& path)
+    {
+        auto uri = newDocument("server/server.luau", "");
+        updateDocument(uri, "-- See `" + path + "`.\nreturn {}\n");
+        lsp::HoverParams params;
+        params.textDocument = lsp::TextDocumentIdentifier{uri};
+        params.position = lsp::Position{0, 9};
+        auto result = workspace.hover(params, nullptr);
+        return result ? result->contents.value : "";
+    };
+
+    CHECK_EQ(hover("./define/described.luau"), "`./define/described.luau`" + kDocumentationBreaker + "Defines `Foo`.\n");
+    CHECK_EQ(hover("./../define/plain.luau"), "`./define/plain.luau`");
+    CHECK_EQ(hover("./define/broken.luau"), "`./define/broken.luau`" + kDocumentationBreaker + "Broken.\n");
+    CHECK_EQ(hover("./define/types.d.luau"), "`./define/types.d.luau`");
+    CHECK_EQ(hover("./define/missing.luau"), "");
+}
+
 TEST_CASE_FIXTURE(Fixture, "hovering_works_with_very_long_lines")
 {
     const std::string length(300000, ' ');
@@ -1531,6 +1674,208 @@ TEST_CASE_FIXTURE(Fixture, "hovering_works_with_very_long_lines")
     params.textDocument = lsp::TextDocumentIdentifier{uri};
     params.position = lsp::Position{2, 6};
     CHECK(workspace.hover(params, nullptr));
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_a_type_in_a_comment_without_backticks_shows_nothing")
+{
+    auto [source, marker] = sourceWithMarker(R"(
+        type Foo = { x: number }
+        -- Reads a F|oo
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    CHECK_FALSE(result);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_unknown_types_in_a_comment_shows_nothing")
+{
+    auto [source, marker] = sourceWithMarker(R"(
+        -- Reads a `Un|known`
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    CHECK_FALSE(result);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_code_in_a_comment_that_is_not_only_a_type_shows_nothing")
+{
+    auto [source, marker] = sourceWithMarker(R"(
+        type Foo = { x: number }
+        -- Calls `F|oo()`
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    CHECK_FALSE(result);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_a_variable_in_a_comment_shows_its_type")
+{
+    auto [source, marker] = sourceWithMarker(R"(
+        --- Documentation of PREFIX
+        local PREFIX: string = "a"
+
+        -- Starts with `PRE|FIX`
+        local x = 1
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    REQUIRE(result);
+    CHECK_NE(result->contents.value.find("local PREFIX: string"), std::string::npos);
+    CHECK_NE(result->contents.value.find("Documentation of PREFIX"), std::string::npos);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_a_function_in_a_comment_shows_its_signature")
+{
+    auto [source, marker] = sourceWithMarker(R"(
+        -- See `r|un`
+        --- Documentation of run
+        local function run(x: number): string
+            return tostring(x)
+        end
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    REQUIRE(result);
+    CHECK_NE(result->contents.value.find("function run(x: number): string"), std::string::npos);
+    CHECK_NE(result->contents.value.find("Documentation of run"), std::string::npos);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_a_member_of_a_required_module_in_a_comment_shows_it")
+{
+    newDocument("required.luau", R"(
+        local Required = {}
+        --- Documentation of run
+        function Required.run(x: number): string
+            return tostring(x)
+        end
+        return Required
+    )");
+
+    auto [source, marker] = sourceWithMarker(R"(
+        local Required = require("./required.luau")
+        -- See `Required.r|un`
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    REQUIRE(result);
+    CHECK_NE(result->contents.value.find("function Required.run(x: number): string"), std::string::npos);
+    CHECK_NE(result->contents.value.find("Documentation of run"), std::string::npos);
+}
+
+TEST_CASE_FIXTURE(Fixture, "a_member_of_a_member_in_a_comment_can_be_looked_up")
+{
+    auto uri = newDocument("main.luau", R"(-- See `Enum.Color.Red`, `Enum.Color.Pink`, `Enum.Shade.Red`, `Enum.Color.` and `Enum..Red`
+const Enum = {
+    Color = {
+        --- Like a tomato.
+        Red = "red",
+    },
+}
+print(Enum)
+)");
+    lsp::TextDocumentIdentifier document{uri};
+    auto hover = workspace.hover(lsp::HoverParams{document, lsp::Position{0, 20}}, nullptr);
+    REQUIRE(hover);
+    CHECK_EQ(hover->contents.value, codeBlock("luau", "Enum.Color.Red: string = \"red\"") + kDocumentationBreaker + "Like a tomato.\n");
+
+    auto definition = workspace.gotoDefinition(lsp::DefinitionParams{document, lsp::Position{0, 20}}, nullptr);
+    REQUIRE_EQ(definition.size(), 1);
+    CHECK_EQ(definition[0].range.start, lsp::Position{4, 8});
+
+    auto tokens = workspace.semanticTokens(lsp::SemanticTokensParams{document}, nullptr);
+    REQUIRE(tokens);
+    // `Enum`, `Color` and `Red`: how far each is from the one before, and its length
+    REQUIRE_GE(tokens->data.size(), 15);
+    CHECK_EQ(std::vector<size_t>(tokens->data.begin(), tokens->data.begin() + 3), std::vector<size_t>{0, 8, 4});
+    CHECK_EQ(std::vector<size_t>(tokens->data.begin() + 5, tokens->data.begin() + 8), std::vector<size_t>{0, 5, 5});
+    CHECK_EQ(std::vector<size_t>(tokens->data.begin() + 10, tokens->data.begin() + 13), std::vector<size_t>{0, 6, 3});
+
+    for (size_t character : {35, 54, 72, 85})
+    {
+        CAPTURE(character);
+        CHECK_FALSE(workspace.hover(lsp::HoverParams{document, lsp::Position{0, character}}, nullptr));
+    }
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_an_unknown_member_in_a_comment_shows_nothing")
+{
+    auto [source, marker] = sourceWithMarker(R"(
+        local Table = { x = 1 }
+        -- See `Table.miss|ing`
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    CHECK_FALSE(result);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_a_variable_that_is_not_visible_from_the_comment_shows_nothing")
+{
+    auto [source, marker] = sourceWithMarker(R"(
+        local function run(hidden: number)
+        end
+        -- See `hid|den`
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    CHECK_FALSE(result);
+}
+
+TEST_CASE_FIXTURE(Fixture, "types_in_a_comment_take_priority_over_variables")
+{
+    auto [source, marker] = sourceWithMarker(R"(
+        type Foo = { x: number }
+        local Foo = 1
+        -- See `F|oo`
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    REQUIRE(result);
+    CHECK_NE(result->contents.value.find("type Foo = {"), std::string::npos);
 }
 
 TEST_CASE_FIXTURE(Fixture, "hovering_a_function_lists_the_errors_it_can_raise")
@@ -1692,7 +2037,7 @@ const ERRORS = table.freeze({
 })
 print(ERRORS)
 )");
-    for (auto position : {lsp::Position{1, 8}, lsp::Position{8, 8}})
+    for (auto position : {lsp::Position{0, 8}, lsp::Position{1, 8}, lsp::Position{8, 8}})
     {
         CAPTURE(position.line);
         auto result = workspace.hover(lsp::HoverParams{lsp::TextDocumentIdentifier{uri}, position}, nullptr);
@@ -1791,6 +2136,36 @@ TEST_CASE_FIXTURE(Fixture, "hovering_a_constant_in_a_table_shows_its_value")
     REQUIRE(result);
     CAPTURE(result->contents.value);
     CHECK_NE(result->contents.value.find("Blocked: string = \"Something is in the way.\""), std::string::npos);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovering_a_constant_in_a_comment_shows_its_value")
+{
+    newDocument("errors.luau", R"(
+        local function fail(message: string, ...: string | number): never
+            return error(message:format(...), 0)
+        end
+        return table.freeze({
+            fail = fail,
+            Blocked = "Something is in the way.",
+            --- The player can't build there.
+            Untrusted = "No permission.",
+            Unused = "Never raised.",
+        })
+    )");
+    auto [source, marker] = sourceWithMarker(R"(
+        local Errors = require("./errors.luau")
+        -- See `Errors.Blo|cked`
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.hover(params, nullptr);
+    REQUIRE(result);
+    CAPTURE(result->contents.value);
+    CHECK_NE(result->contents.value.find("Errors.Blocked: string = \"Something is in the way.\""), std::string::npos);
 }
 
 TEST_CASE_FIXTURE(Fixture, "hovering_a_field_that_changes_does_not_show_its_first_value")

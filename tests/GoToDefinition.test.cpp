@@ -249,8 +249,8 @@ TEST_CASE_FIXTURE(Fixture, "variable_that_holds_a_module_goes_to_its_file")
         return workspace.gotoDefinition(params, nullptr);
     };
 
-    // The declaration and a use
-    for (const auto& position : {lsp::Position{0, 8}, lsp::Position{1, 8}})
+    // The declaration, a use and a comment
+    for (const auto& position : {lsp::Position{0, 8}, lsp::Position{1, 8}, lsp::Position{2, 6}})
     {
         auto result = find(position.line, position.character);
         REQUIRE_EQ(result.size(), 1);
@@ -764,6 +764,132 @@ TEST_CASE_FIXTURE(Fixture, "go_to_definition_on_original_local_function_definiti
     CHECK_EQ(result[0].range, lsp::Range{{1, 23}, {1, 36}});
 }
 
+TEST_CASE_FIXTURE(Fixture, "type_in_a_comment_goes_to_its_definition")
+{
+    auto [source, position] = sourceWithMarker(R"(
+        type Foo = { x: number }
+        -- Reads a `F|oo`
+    )");
+    auto document = newDocument("main.luau", source);
+
+    auto params = lsp::DefinitionParams{};
+    params.textDocument = lsp::TextDocumentIdentifier{document};
+    params.position = position;
+
+    auto result = workspace.gotoDefinition(params, nullptr);
+    REQUIRE_EQ(result.size(), 1);
+    CHECK_EQ(result[0].uri, document);
+    CHECK_EQ(result[0].range.start.line, 1);
+}
+
+TEST_CASE_FIXTURE(Fixture, "type_from_a_required_module_in_a_comment_goes_to_its_definition")
+{
+    auto required = newDocument("required.luau", R"(
+        --- Documentation of Foo
+        export type Foo = { x: number }
+        return {}
+    )");
+
+    auto [source, position] = sourceWithMarker(R"(
+        -- Uses `Required.F|oo`
+        local Required = require("./required.luau")
+    )");
+    auto document = newDocument("main.luau", source);
+
+    auto params = lsp::DefinitionParams{};
+    params.textDocument = lsp::TextDocumentIdentifier{document};
+    params.position = position;
+
+    auto result = workspace.gotoDefinition(params, nullptr);
+    REQUIRE_EQ(result.size(), 1);
+    CHECK_EQ(result[0].uri, required);
+    CHECK_EQ(result[0].range.start.line, 2);
+}
+
+TEST_CASE_FIXTURE(Fixture, "unprefixed_type_from_a_required_module_in_a_comment_goes_to_its_definition")
+{
+    auto required = newDocument("required.luau", R"(
+        --- Documentation of Foo
+        export type Foo = { x: number }
+        return {}
+    )");
+
+    auto [source, position] = sourceWithMarker(R"(
+        -- Uses `F|oo`
+        local Required = require("./required.luau")
+    )");
+    auto document = newDocument("main.luau", source);
+
+    auto params = lsp::DefinitionParams{};
+    params.textDocument = lsp::TextDocumentIdentifier{document};
+    params.position = position;
+
+    auto result = workspace.gotoDefinition(params, nullptr);
+    REQUIRE_EQ(result.size(), 1);
+    CHECK_EQ(result[0].uri, required);
+}
+
+TEST_CASE_FIXTURE(Fixture, "ordinary_words_in_a_comment_have_no_definition")
+{
+    auto [source, position] = sourceWithMarker(R"(
+        type Foo = { x: number }
+        -- Reads a F|oo
+    )");
+    auto document = newDocument("main.luau", source);
+
+    auto params = lsp::DefinitionParams{};
+    params.textDocument = lsp::TextDocumentIdentifier{document};
+    params.position = position;
+
+    auto result = workspace.gotoDefinition(params, nullptr);
+    CHECK(result.empty());
+}
+
+TEST_CASE_FIXTURE(Fixture, "variable_in_a_comment_goes_to_its_definition")
+{
+    auto [source, position] = sourceWithMarker(R"(
+        local PREFIX = "a"
+        -- Starts with `PRE|FIX`
+    )");
+    auto document = newDocument("main.luau", source);
+
+    auto params = lsp::DefinitionParams{};
+    params.textDocument = lsp::TextDocumentIdentifier{document};
+    params.position = position;
+
+    auto result = workspace.gotoDefinition(params, nullptr);
+    REQUIRE_EQ(result.size(), 1);
+    CHECK_EQ(result[0].uri, document);
+    CHECK_EQ(result[0].range.start.line, 1);
+}
+
+TEST_CASE_FIXTURE(Fixture, "member_of_a_required_module_in_a_comment_goes_to_its_definition")
+{
+    auto required = newDocument("required.luau", R"(
+        local Required = {}
+        --- Documentation of run
+        function Required.run(x: number): string
+            return tostring(x)
+        end
+        return Required
+    )");
+
+    auto [source, position] = sourceWithMarker(R"(
+        local Required = require("./required.luau")
+        -- See `Required.r|un`
+    )");
+    auto document = newDocument("main.luau", source);
+
+    auto params = lsp::DefinitionParams{};
+    params.textDocument = lsp::TextDocumentIdentifier{document};
+    params.position = position;
+
+    auto result = workspace.gotoDefinition(params, nullptr);
+    REQUIRE_EQ(result.size(), 1);
+    CHECK_EQ(result[0].uri, required);
+    CHECK_EQ(result[0].range.start.line, 3);
+}
+
 TEST_CASE_FIXTURE(Fixture, "go_to_definition_of_a_standard_library_function_error")
 {
     auto [source, marker] = sourceWithMarker(R"(
@@ -900,6 +1026,83 @@ TEST_CASE_FIXTURE(Fixture, "go_to_definition_of_a_string_method_format")
     CAPTURE(line);
     CHECK_EQ(line.find("\tformat: "), 0);
     CHECK_EQ(line.substr(result[0].range.start.character, result[0].range.end.character - result[0].range.start.character), "format");
+}
+
+TEST_CASE_FIXTURE(Fixture, "go_to_definition_in_a_comment_of_a_standard_library_member_floor")
+{
+    auto [source, marker] = sourceWithMarker(R"(
+        -- See `math.fl|oor`
+        local x = 1
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::DefinitionParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    auto result = workspace.gotoDefinition(params, nullptr);
+    REQUIRE_EQ(result.size(), 1);
+    CHECK_EQ(result[0].uri, getStandardLibraryUri());
+    CHECK(workspace.isDefinitionFile(result[0].uri));
+
+    auto text = Luau::FileUtils::readFile(result[0].uri.fsPath());
+    REQUIRE(text);
+    auto lines = Luau::split(*text, '\n');
+    auto line = std::string(lines[result[0].range.start.line]);
+    CAPTURE(line);
+    CHECK_EQ(line.find("\tfloor: "), 0);
+    CHECK_EQ(line.substr(result[0].range.start.character, result[0].range.end.character - result[0].range.start.character), "floor");
+}
+
+TEST_CASE_FIXTURE(Fixture, "path_of_a_script_in_a_comment_opens_the_script")
+{
+    // The folder above the workspace has a file that must not be found
+    workspace.rootUri = Uri::file(tempDir.path()).resolvePath("open");
+    tempDir.write_child("outside.luau", "");
+    for (auto file :
+        {"open/mod/define/define.luau", "open/mod/server/player.luau", "open/mod/player.luau", "open/top.luau", "open/mod/server/names.luau"})
+        tempDir.write_child(file, "return {}\n");
+
+    auto go = [&](const std::string& path, const std::string& document = "mod/server/server.luau")
+    {
+        auto uri = newDocument(document, "");
+        updateDocument(uri, "-- See `" + path + "`.\nlocal names = { luau = 1 }\nreturn names\n");
+        lsp::DefinitionParams params;
+        params.textDocument = lsp::TextDocumentIdentifier{uri};
+        params.position = lsp::Position{0, 9};
+        return workspace.gotoDefinition(params, nullptr);
+    };
+    auto check = [&](const std::string& path, const std::string& expected)
+    {
+        CAPTURE(path);
+        auto result = go(path);
+        REQUIRE_EQ(result.size(), 1);
+        CHECK_EQ(result[0].uri, workspace.rootUri.resolvePath(expected));
+        CHECK_EQ(result[0].range, lsp::Range{{0, 0}, {0, 0}});
+    };
+
+    check("./define/define.luau", "mod/define/define.luau");
+    check("./../define/define.luau", "mod/define/define.luau");
+    check("./player.luau", "mod/server/player.luau");
+    check("./mod/player.luau", "mod/player.luau");
+    check("./top.luau", "top.luau");
+
+    CHECK(go("./missing.luau").empty());
+    CHECK(go("./define.luau").empty());
+    CHECK(go("./outside.luau").empty());
+    CHECK(go("./../../../outside.luau").empty());
+    CHECK(go("./" + Uri::file(tempDir.path()).resolvePath("outside.luau").path).empty());
+    // A file that isn't in the workspace only finds those next to it or below
+    CHECK_EQ(go("./outside.luau", "../main.luau").size(), 1);
+    CHECK(go("./../outside.luau", "../other/main.luau").empty());
+
+    // Without the start of a path, it can only be a name
+    CHECK(go("player.luau").empty());
+    CHECK(go("define/define.luau").empty());
+    CHECK(go("../define/define.luau").empty());
+    auto result = go("names.luau");
+    REQUIRE_EQ(result.size(), 1);
+    CHECK_EQ(result[0].uri, workspace.rootUri.resolvePath("mod/server/server.luau"));
 }
 
 TEST_SUITE_END();

@@ -30,6 +30,10 @@ struct Reference
     }
 };
 
+struct CommentReference;
+struct ResolvedCommentType;
+struct ResolvedCommentValue;
+
 /// Where the declarations of the standard library are written
 const Uri& getStandardLibraryUri();
 std::string getWordAtPosition(const TextDocument& document, const Luau::Position& position);
@@ -240,6 +244,17 @@ public:
     };
 
     // Documentation and lookups, by the file that implements them
+
+    // CommentReferences.cpp and Hover.cpp: names and paths in backticks inside comments
+    /// Finds the script that a comment names, such as `./define/define.luau`. The path can start from the folder of the comment's file
+    /// or from any folder above it, up to that of the workspace. The nearest one is used.
+    std::optional<Uri> findFileInComment(const TextDocument& textDocument, const CommentReference& reference) const;
+    std::optional<lsp::Hover> hoverInComment(const Luau::ModuleName& moduleName, const Luau::SourceModule& sourceModule,
+        const Luau::ModulePtr& module, const TextDocument& textDocument, const Luau::Position& position);
+    std::string hoverFileInComment(const Uri& file);
+    std::string hoverTypeInComment(const Luau::ModuleName& moduleName, const CommentReference& reference, const ResolvedCommentType& resolved);
+    std::string hoverValueInComment(
+        const Luau::ModuleName& moduleName, const Luau::ModulePtr& module, const CommentReference& reference, const ResolvedCommentValue& resolved);
 
     // Hover.cpp
     /// Makes the hover. It can miss details of functions, see `modulesMissingTypes`.

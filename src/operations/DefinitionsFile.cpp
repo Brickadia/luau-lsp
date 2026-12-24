@@ -3,6 +3,7 @@
 
 #include <algorithm>
 
+#include "LSP/CommentReferences.hpp"
 #include "LSP/DocumentationParser.hpp"
 #include "LSP/LuauDocumentation.hpp"
 #include "LSP/LuauExt.hpp"
@@ -281,7 +282,12 @@ static std::optional<DefinitionsName> findDefinitionsName(
     const Luau::SourceModule& sourceModule, const TextDocument& document, const Luau::Position& position)
 {
     if (Luau::isWithinComment(sourceModule, position))
-        return std::nullopt;
+    {
+        auto reference = findCommentReferenceAtPosition(sourceModule, document, position);
+        if (!reference || reference->prefix)
+            return std::nullopt;
+        return DefinitionsName{reference->name, true, std::nullopt, {}};
+    }
 
     auto word = getWordAtPosition(document, position);
     FindDefinitionsName finder{position, word};

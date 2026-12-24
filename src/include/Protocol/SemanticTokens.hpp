@@ -34,6 +34,8 @@ enum struct SemanticTokenTypes
     RegExp,
     Operator,
     Decorator,
+    /// Not part of the protocol. The path of a script in a comment.
+    Link,
 };
 const SemanticTokenTypes SemanticTokenTypesList[] = {
     SemanticTokenTypes::Namespace,
@@ -59,6 +61,7 @@ const SemanticTokenTypes SemanticTokenTypesList[] = {
     SemanticTokenTypes::RegExp,
     SemanticTokenTypes::Operator,
     SemanticTokenTypes::Decorator,
+    SemanticTokenTypes::Link,
 };
 NLOHMANN_JSON_SERIALIZE_ENUM(SemanticTokenTypes, {
                                                      {SemanticTokenTypes::Namespace, "namespace"},
@@ -84,6 +87,7 @@ NLOHMANN_JSON_SERIALIZE_ENUM(SemanticTokenTypes, {
                                                      {SemanticTokenTypes::RegExp, "regexp"},
                                                      {SemanticTokenTypes::Operator, "operator"},
                                                      {SemanticTokenTypes::Decorator, "decorator"},
+                                                     {SemanticTokenTypes::Link, "link"},
                                                  })
 
 enum struct SemanticTokenModifiers : uint16_t

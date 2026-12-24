@@ -106,10 +106,19 @@
         }
       }
     ],
+    "semanticTokenTypes": [
+      {
+        "id": "link",
+        "description": "The path of a script in a comment"
+      }
+    ],
     "semanticTokenScopes": [
       {
         "language": "luau",
         "scopes": {
+          "link": [
+            "markup.underline.link"
+          ],
           "variable.defaultLibrary.readonly": [
             "constant.language.global.luau"
           ],

@@ -2403,6 +2403,7 @@ declare Content: {
 
     check("local x: Brick|Type? = nil", "Brickadia.d.luau", "declare extern type BrickType");
     check("local x: Sha|red? = nil", "Brickadia.d.luau", "export type Shared");
+    check("-- A `Brick|Type`", "Brickadia.d.luau", "declare extern type BrickType");
     check("local x = bri|ck", "Brickadia.d.luau", "declare brick");
     check("local x = make|Brick()", "Brickadia.d.luau", "declare function makeBrick");
     check("local x = Con|tent.ChatCommand", "Brickadia.d.luau", "declare Content");
@@ -2472,6 +2473,7 @@ declare Game: { read first: Entity }
     const std::string entity = "declare extern type Entity extends Object with";
     check("declare extern type Entity extends Obj|ect with", "type Object", "The root of everything.", object);
     check("declare extern type Ent|ity extends Object with", "type Entity extends Object", "Has a position.", entity);
+    check("--- Has a position. See `Obj|ect`.", "type Object", "The root of everything.", object);
     check("    read owner: Obj|ect?", "type Object", "The root of everything.", object);
     check("    read al|ive: boolean", "read alive: boolean", "Whether it exists.", "    read alive: boolean");
     check("    read alive: bool|ean", "type boolean", "Either `true` or `false`.", "type boolean");
@@ -2483,6 +2485,81 @@ declare Game: { read first: Entity }
     check("declare function make|Entity(at: Offset): Box<Entity>", "declare function makeEntity(at: Offset): Box<Entity>", "Makes one.",
         "declare function makeEntity(at: Offset): Box<Entity>");
     check("declare Game: { read first: Ent|ity }", "type Entity extends Object", "Has a position.", entity);
+}
+
+TEST_CASE("enums_have_the_same_tokens_in_code_and_in_comments")
+{
+    BrickadiaContentFixture f("mymod", ".types", R"(
+declare extern type Color with end
+declare Enum: { Color: { Red: Color, Blue: Color, [number]: Color? } }
+)");
+    f.tempDir.write_child("mymod/Meta/Bundle.json", R"({"type":"Mod","modId":"mymod","dependencies":[]})");
+    Uri uri = f.openDoc("mymod/server/main.luau", "-- `Enum.Color.Red`\nlocal x = Enum.Color.Red\n");
+    auto tokens = f.workspace->semanticTokens(lsp::SemanticTokensParams{lsp::TextDocumentIdentifier{uri}}, nullptr);
+    REQUIRE(tokens);
+    REQUIRE_EQ(tokens->data.size(), 30);
+    for (size_t line = 0; line < 2; ++line)
+    {
+        CAPTURE(line);
+        auto type = [&](size_t part)
+        {
+            return tokens->data.at((line * 3 + part) * 5 + 3);
+        };
+        CHECK_EQ(type(0), static_cast<size_t>(lsp::SemanticTokenTypes::Class));
+        CHECK_EQ(type(1), static_cast<size_t>(lsp::SemanticTokenTypes::Enum));
+        CHECK_EQ(type(2), static_cast<size_t>(lsp::SemanticTokenTypes::EnumMember));
+    }
+    // The modifiers are the same too
+    for (size_t part = 0; part < 3; ++part)
+        CHECK_EQ(tokens->data.at(part * 5 + 4), tokens->data.at((part + 3) * 5 + 4));
+}
+
+TEST_CASE("members_of_types_in_comments_are_resolved")
+{
+    // The function that creates a type has the same name as the type
+    BrickadiaContentFixture f("mymod", ".types", R"(
+declare extern type Order with
+    --- What it is for.
+    label: string
+    --- Adds an item.
+    function Add(self, item: string): number
+end
+declare function Order(): Order
+)");
+    f.tempDir.write_child("mymod/Meta/Bundle.json", R"({"type":"Mod","modId":"mymod","dependencies":[]})");
+    Uri uri = f.openDoc("mymod/server/main.luau",
+        "-- `Order:Add` `Order.label` `Order:Missing` `Order:Add:Add` `:Add` `Order:`\nlocal order = Order()\n-- `order:Add`\n");
+
+    auto hover = [&](unsigned int line, unsigned int column)
+    {
+        lsp::HoverParams params;
+        params.textDocument = {uri};
+        params.position = {line, column};
+        auto result = f.workspace->hover(params, nullptr);
+        return result ? result->contents.value : "";
+    };
+    CHECK_NE(hover(0, 11).find("Order:Add(item: string): number"), std::string::npos);
+    CHECK_NE(hover(0, 11).find("Adds an item."), std::string::npos);
+    CHECK_NE(hover(0, 24).find("Order.label: string"), std::string::npos);
+    CHECK_NE(hover(0, 24).find("What it is for."), std::string::npos);
+    CHECK_EQ(hover(0, 40), "");
+    CHECK_EQ(hover(0, 56), "");
+    CHECK_NE(hover(2, 11).find("order:Add("), std::string::npos);
+
+    lsp::DefinitionParams definition;
+    definition.textDocument = {uri};
+    definition.position = {0, 11};
+    auto locations = f.workspace->gotoDefinition(definition, nullptr);
+    REQUIRE_EQ(locations.size(), 1);
+    CHECK_EQ(locations[0].range.start.line, 5);
+
+    auto tokens = f.workspace->semanticTokens(lsp::SemanticTokensParams{lsp::TextDocumentIdentifier{uri}}, nullptr);
+    REQUIRE(tokens);
+    REQUIRE_GE(tokens->data.size(), 20);
+    CHECK_EQ(tokens->data[3], static_cast<size_t>(lsp::SemanticTokenTypes::Type));
+    CHECK_EQ(tokens->data[8], static_cast<size_t>(lsp::SemanticTokenTypes::Method));
+    CHECK_EQ(tokens->data[13], static_cast<size_t>(lsp::SemanticTokenTypes::Type));
+    CHECK_EQ(tokens->data[18], static_cast<size_t>(lsp::SemanticTokenTypes::Property));
 }
 
 TEST_CASE("references_of_names_in_a_definitions_file_include_scripts")

@@ -1,6 +1,7 @@
 #include "LSP/Workspace.hpp"
 
 #include "Luau/AstQuery.h"
+#include "LSP/CommentReferences.hpp"
 #include "LSP/LuauExt.hpp"
 
 #include <algorithm>
@@ -190,6 +191,33 @@ lsp::DefinitionResult WorkspaceFolder::gotoDefinition(const lsp::DefinitionParam
             }
         }
     };
+
+    if (Luau::isWithinComment(*sourceModule, position))
+    {
+        auto reference = findCommentReferenceAtPosition(*sourceModule, *textDocument, position);
+        if (!reference)
+            return result;
+
+        if (reference->isFile)
+        {
+            if (auto file = findFileInComment(*textDocument, *reference))
+                result.emplace_back(lsp::Location{*file, lsp::Range{{0, 0}, {0, 0}}});
+        }
+        else if (auto type = resolveCommentType(*module, *reference))
+        {
+            addAll(findTypeReferenceLocations(*textDocument, type->scope, type->prefix, reference->name));
+        }
+        else if (auto value = resolveCommentValue(*module, *reference))
+        {
+            if (value->properties.empty())
+                addBinding(value->binding, reference->name);
+            else
+                addLocations(findLocationsForProperties(value->properties));
+            if (result.empty() && !value->properties.empty())
+                addAll(gotoStandardLibrary(value->properties[0].property.documentationSymbol));
+        }
+        return result;
+    }
 
     if (auto binding = Luau::findBindingAtPosition(*module, *sourceModule, position))
     {
