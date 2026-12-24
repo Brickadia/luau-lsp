@@ -562,6 +562,70 @@
     "comment": {
       "patterns": [
         {
+          "begin": "^\\s*(---?)\\s*(```luau?)\\s*$",
+          "while": "^\\s*(?!---?\\s*```)(---?)",
+          "beginCaptures": {
+            "1": {
+              "name": "comment.line.double-dash.luau"
+            },
+            "2": {
+              "name": "comment.line.double-dash.luau"
+            }
+          },
+          "whileCaptures": {
+            "1": {
+              "name": "comment.line.double-dash.luau"
+            }
+          },
+          "contentName": "meta.embedded.block.luau",
+          "patterns": [
+            {
+              "include": "source.luau"
+            }
+          ]
+        },
+        {
+          "begin": "^\\s*(---?)\\s*(```jsonc?)\\s*$",
+          "while": "^\\s*(?!---?\\s*```)(---?)",
+          "beginCaptures": {
+            "1": {
+              "name": "comment.line.double-dash.luau"
+            },
+            "2": {
+              "name": "comment.line.double-dash.luau"
+            }
+          },
+          "whileCaptures": {
+            "1": {
+              "name": "comment.line.double-dash.luau"
+            }
+          },
+          "contentName": "meta.embedded.block.json",
+          "patterns": [
+            {
+              "include": "source.json.comments"
+            }
+          ]
+        },
+        {
+          "begin": "^\\s*(---?)\\s*(```\\w[^`]*)\\s*$",
+          "while": "^\\s*(?!---?\\s*```)(---?)",
+          "beginCaptures": {
+            "1": {
+              "name": "comment.line.double-dash.luau"
+            },
+            "2": {
+              "name": "comment.line.double-dash.luau"
+            }
+          },
+          "whileCaptures": {
+            "1": {
+              "name": "comment.line.double-dash.luau"
+            }
+          },
+          "contentName": "comment.line.double-dash.code-block.luau"
+        },
+        {
           "name": "comment.block.luau",
           "begin": "--\\[(=*)\\[",
           "end": "\\]\\1\\]",

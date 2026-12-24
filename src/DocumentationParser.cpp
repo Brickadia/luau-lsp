@@ -1,8 +1,11 @@
 #include "LSP/BoundedJson.hpp"
 #include "LSP/DocumentationParser.hpp"
 #include "LSP/Workspace.hpp"
+#include "LSP/LuauDocumentation.hpp"
 #include "LSP/LuauExt.hpp"
 #include "LuauFileUtils.hpp"
+#include <limits>
+#include <sstream>
 #include <filesystem>
 #include <regex>
 #include <algorithm>
@@ -62,6 +65,8 @@ void parseDocumentation(const std::vector<std::string>& documentationFiles, Luau
                     std::string codeSample;
                     if (info.contains("documentation"))
                         info.at("documentation").get_to(documentation);
+                    if (symbol == "@luau/global/error")
+                        documentation += getErrorLevelsDocumentation();
                     if (info.contains("learn_more_link"))
                         info.at("learn_more_link").get_to(learnMoreLink);
                     if (info.contains("code_sample"))
@@ -133,6 +138,78 @@ static bool isSafeLearnMoreLink(std::string_view url)
     return true;
 }
 
+/// The number of characters in UTF-8 text, for lining up columns
+static size_t displayWidth(std::string_view text)
+{
+    return std::count_if(text.begin(), text.end(),
+        [](char c)
+        {
+            return (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+        });
+}
+
+/// Splits text into lines of at most `width` characters. Only a single word can be longer
+static std::vector<std::string> wrapText(const std::string& text, size_t width)
+{
+    std::vector<std::string> lines{""};
+    std::istringstream words(text);
+    for (std::string word; words >> word;)
+    {
+        auto& line = lines.back();
+        if (line.empty())
+            line = word;
+        else if (displayWidth(line) + 1 + displayWidth(word) <= width)
+            line += " " + word;
+        else
+            lines.push_back(word);
+    }
+    return lines;
+}
+
+/// Starts a section, with a heading that stands out from the text before it
+static void startSection(std::string& result, const std::string& title)
+{
+    trim_end(result);
+    if (!result.empty())
+        result += "\n\n";
+    result += "### " + title + "\n";
+}
+
+/// Prints parameters as code, one on each line, with the descriptions as comments behind them.
+/// Editors only color the types inside a code block.
+static std::string printParameters(const std::vector<std::pair<std::string, std::string>>& parameters)
+{
+    // Fits in VS Code's hover with its default font
+    constexpr size_t kMaxWidth = 60;
+    constexpr size_t kMinDescriptionWidth = 25;
+    static const std::string kSeparator = " -- ";
+
+    // Longer parameters don't move the other descriptions
+    size_t nameWidth = 0;
+    for (const auto& [name, _] : parameters)
+        if (displayWidth(name) + kSeparator.size() + kMinDescriptionWidth <= kMaxWidth)
+            nameWidth = std::max(nameWidth, displayWidth(name));
+
+    std::string result;
+    for (const auto& [name, description] : parameters)
+    {
+        if (!result.empty())
+            result += "\n";
+        result += name;
+        if (description.find_first_not_of(" \t\r\n") == std::string::npos)
+            continue;
+
+        size_t column = displayWidth(name);
+        for (const auto& line : wrapText(description, kMaxWidth - kSeparator.size() - nameWidth))
+        {
+            result += std::string(nameWidth - std::min(nameWidth, column), ' ') + kSeparator + line + "\n";
+            column = 0;
+        }
+        result.pop_back();
+    }
+    return codeBlock("luau", result);
+}
+
 static std::optional<std::string> printDocumentationImpl(const Luau::DocumentationDatabase& database, const Luau::DocumentationSymbol& symbol,
     bool includeParamsAndReturns, std::unordered_set<Luau::DocumentationSymbol>& visited, int depth);
 
@@ -191,19 +268,16 @@ static std::optional<std::string> printDocumentationImpl(const Luau::Documentati
 
                 if (hasParamDocs)
                 {
-                    if (!result.empty())
-                        result += "\n\n";
-                    result += "**Parameters**\n";
+                    startSection(result, "Parameters");
+                    std::vector<std::pair<std::string, std::string>> rows;
                     for (const auto& param : func->parameters)
                     {
                         auto paramDoc = resolveDocumentationTextImpl(database, param.documentation, visited, depth + 1);
                         if (paramDoc.empty())
                             continue;
-                        if (!param.name.empty())
-                            result += "\n- " + inlineCode(param.name) + " " + paramDoc;
-                        else
-                            result += "\n- " + paramDoc;
+                        rows.emplace_back(param.name, paramDoc);
                     }
+                    result += printParameters(rows);
                 }
 
                 bool hasReturnDocs = false;
@@ -218,9 +292,7 @@ static std::optional<std::string> printDocumentationImpl(const Luau::Documentati
 
                 if (hasReturnDocs)
                 {
-                    if (!result.empty())
-                        result += "\n\n";
-                    result += "**Returns**\n";
+                    startSection(result, "Returns");
                     for (const auto& ret : func->returns)
                     {
                         auto retDoc = resolveDocumentationTextImpl(database, ret, visited, depth + 1);
@@ -314,9 +386,30 @@ std::optional<std::string> printParameterDocumentation(
     return std::nullopt;
 }
 
-std::string printMoonwaveDocumentation(const std::vector<std::string>& comments)
+/// Whether a line starts a list item, such as `* item`, `- item` or `1. item`
+static bool isListItem(const std::string& line)
 {
-    if (comments.empty())
+    // This isn't a regex, as those can overflow the stack on a long line
+    const size_t begin = line.find_first_not_of(" \t");
+    if (begin == std::string::npos)
+        return false;
+
+    size_t end = begin + 1;
+    if (isdigit(static_cast<unsigned char>(line[begin])))
+    {
+        end = line.find_first_not_of("0123456789", begin);
+        if (end == std::string::npos || (line[end] != '.' && line[end] != ')'))
+            return false;
+        ++end;
+    }
+    else if (line[begin] != '*' && line[begin] != '+' && line[begin] != '-')
+        return false;
+    return end < line.size() && isspace(static_cast<unsigned char>(line[end]));
+}
+
+std::string printMoonwaveDocumentation(const std::vector<std::string>& comments, const FunctionDetails& function)
+{
+    if (comments.empty() && function.parameters.empty() && function.errors.empty())
         return "";
 
     std::string result;
@@ -325,16 +418,30 @@ std::string printMoonwaveDocumentation(const std::vector<std::string>& comments)
     std::vector<std::string> returns{};
     std::vector<std::string> throws{};
 
+    // The tag that the following lines belong to, until a blank line or another tag
+    std::string* continuedTag = nullptr;
+
+    // How far the list item that the following lines belong to is indented, until a blank line or a line that isn't indented further
+    std::optional<size_t> listItemIndent;
+    bool inCodeBlock = false;
+
     for (auto& comment : comments)
     {
+        if (continuedTag && !Luau::startsWith(comment, "@") && comment.find_first_not_of(" \t\r\n") != std::string::npos)
+        {
+            *continuedTag += " " + comment;
+            continue;
+        }
+        continuedTag = nullptr;
+
         if (Luau::startsWith(comment, "@param "))
-            params.emplace_back(comment);
+            continuedTag = &params.emplace_back(comment);
         else if (Luau::startsWith(comment, "@return "))
-            returns.emplace_back(comment);
+            continuedTag = &returns.emplace_back(comment);
         else if (Luau::startsWith(comment, "@error "))
-            throws.emplace_back(comment);
+            continuedTag = &throws.emplace_back(comment);
         else if (Luau::startsWith(comment, "@field "))
-            fields.emplace_back(comment);
+            continuedTag = &fields.emplace_back(comment);
         else if (comment == "@private")
             result += "**Private**\n";
         else if (comment == "@yields")
@@ -376,12 +483,33 @@ std::string printMoonwaveDocumentation(const std::vector<std::string>& comments)
             // Ignore
             continue;
         else
+        {
+            const size_t indent = comment.find_first_not_of(" \t\r\n");
+            const bool isCodeFence = indent != std::string::npos && comment.compare(indent, 3, "```") == 0;
+
+            if (!inCodeBlock)
+            {
+                if (indent == std::string::npos)
+                    listItemIndent = std::nullopt;
+                else if (isListItem(comment))
+                    listItemIndent = indent;
+                else if (listItemIndent && indent <= *listItemIndent)
+                {
+                    // Markdown would add this line to the list item, unless a blank line separates them
+                    result += "\n";
+                    listItemIndent = std::nullopt;
+                }
+            }
+            if (isCodeFence)
+                inCodeBlock = !inCodeBlock;
+
             result += comment + "\n";
+        }
     }
 
     if (!fields.empty())
     {
-        result += "\n\n**Fields**\n";
+        startSection(result, "Fields");
         for (auto& field : fields)
         {
             auto fieldText = field.substr(7);
@@ -401,31 +529,48 @@ std::string printMoonwaveDocumentation(const std::vector<std::string>& comments)
         }
     }
 
-    if (!params.empty())
+    if (!params.empty() || !function.parameters.empty())
     {
-        result += "\n\n**Parameters**\n";
+        startSection(result, "Parameters");
+        std::vector<std::pair<std::string, std::string>> rows;
+        for (const auto& parameter : function.parameters)
+            rows.emplace_back(parameter.type.empty() ? parameter.name : parameter.name + ": " + parameter.type, "");
         for (auto& param : params)
         {
             auto paramText = param.substr(7);
+            auto space = paramText.find(' ');
+            auto description = space == std::string::npos ? "" : paramText.substr(space);
+            trim(description);
 
-            // Parse name
-            auto paramName = paramText;
-            if (auto space = paramText.find(' '); space != std::string::npos)
+            // The name and description can be separated by a pipe: `@param name | description`
+            if (Luau::startsWith(description, "|"))
+                description.erase(0, 1);
+
+            // The type can be written before the description: `@param name type -- description`
+            std::string type;
+            if (auto delim = description.find(" -- "); delim != std::string::npos)
             {
-                paramName = paramText.substr(0, space);
-                paramText = paramText.substr(space);
+                type = description.substr(0, delim);
+                description.erase(0, delim + 4);
             }
 
-            if (paramText == paramName)
-                result += "\n- `" + paramName + "`";
+            auto name = paramText.substr(0, space);
+            auto known = std::find_if(function.parameters.begin(), function.parameters.end(),
+                [&](const auto& parameter)
+                {
+                    return parameter.name == name;
+                });
+            if (known != function.parameters.end())
+                rows[known - function.parameters.begin()].second = description;
             else
-                result += "\n- `" + paramName + "`" + paramText;
+                rows.emplace_back(type.empty() ? name : name + ": " + type, description);
         }
+        result += printParameters(rows);
     }
 
     if (!returns.empty())
     {
-        result += "\n\n**Returns**\n";
+        startSection(result, "Returns");
         for (auto& ret : returns)
         {
             auto returnText = ret.substr(8);
@@ -445,25 +590,52 @@ std::string printMoonwaveDocumentation(const std::vector<std::string>& comments)
         }
     }
 
-    if (!throws.empty())
+    std::vector<std::pair<std::string, std::string>> errors;
+    for (auto& thr : throws)
     {
-        result += "\n\n**Throws**\n";
-        for (auto& thr : throws)
+        // The name and description can be separated by a pipe or two dashes: `@error name | description`
+        auto description = thr.substr(7);
+        std::string name;
+        for (std::string delimiter : {" | ", " -- "})
         {
-            auto throwText = thr.substr(7);
-
-            // Parse throw type
-            auto throwType = throwText;
-            if (auto delim = throwText.find(" --"); delim != std::string::npos)
+            if (auto delim = description.find(delimiter); delim != std::string::npos)
             {
-                throwType = throwText.substr(0, delim);
-                throwText = throwText.substr(delim);
+                name = description.substr(0, delim);
+                description.erase(0, delim + delimiter.size());
+                break;
             }
+        }
+        trim(name);
+        trim(description);
+        errors.emplace_back(name, description);
+    }
 
-            if (!throwType.empty() && throwType != throwText)
-                result += "\n- `" + throwType + "`" + throwText;
-            else
-                result += "\n- " + throwText;
+    const size_t taggedCount = errors.size();
+    for (const auto& raised : function.errors)
+    {
+        auto isTagged = std::any_of(errors.begin(), errors.begin() + taggedCount,
+            [&](const auto& error)
+            {
+                return error.first.empty() ? error.second == raised.description : error.first == raised.name;
+            });
+        if (!isTagged)
+            errors.emplace_back(raised.name, raised.description);
+    }
+
+    if (!errors.empty())
+    {
+        startSection(result, "Errors");
+        for (const auto& [name, description] : errors)
+        {
+            result += "\n- ";
+            if (!name.empty())
+                result += "**`" + name + "`**";
+            if (!name.empty() && !description.empty())
+                result += ": ";
+            // Written on one line, so that it stays inside its list item
+            for (const auto& word : wrapText(description, 0))
+                result += word + " ";
+            trim_end(result);
         }
     }
 
@@ -653,9 +825,89 @@ std::vector<std::string> WorkspaceFolder::getComments(const Luau::ModuleName& mo
             return {};
     }
 
-    auto commentLocations = getCommentLocations(sourceModule, node);
+    return readComments(moduleName, **textDocument, getCommentLocations(sourceModule, node), /* includeAllComments= */ false);
+}
+
+/// Whether a statement only requires modules, as in `local Module = require("./module")`
+static bool isRequireStatement(const Luau::AstStat* stat)
+{
+    auto local = stat->as<Luau::AstStatLocal>();
+    return local && local->values.size > 0 &&
+           std::all_of(local->values.begin(), local->values.end(),
+               [](const Luau::AstExpr* value)
+               {
+                   auto call = value->as<Luau::AstExprCall>();
+                   auto function = call ? call->func->as<Luau::AstExprGlobal>() : nullptr;
+                   return function && function->name == "require";
+               });
+}
+
+std::vector<std::string> WorkspaceFolder::getModuleComments(const Luau::ModuleName& moduleName)
+{
+    auto sourceModule = frontend.getSourceModule(moduleName);
+    auto textDocument = fileResolver.getOrCreateTextDocumentFromModuleName(moduleName);
+    if (!sourceModule || !sourceModule->root || !textDocument)
+        return {};
+
+    // The lines that hold the modules this one requires, and the line where the rest of its code starts
+    std::vector<std::pair<unsigned int, unsigned int>> requireLines;
+    auto codeLine = std::numeric_limits<unsigned int>::max();
+    for (auto stat : sourceModule->root->body)
+    {
+        if (!isRequireStatement(stat))
+        {
+            codeLine = stat->location.begin.line;
+            break;
+        }
+        requireLines.emplace_back(stat->location.begin.line, stat->location.end.line);
+    }
+    auto isRequireLine = [&](unsigned int line)
+    {
+        return std::any_of(requireLines.begin(), requireLines.end(),
+            [&](const auto& lines)
+            {
+                return line >= lines.first && line <= lines.second;
+            });
+    };
+
+    std::vector<Luau::Comment> commentLocations;
+    // A comment right above code describes that instead, and one behind code belongs to its line
+    auto isModuleComment = [&]()
+    {
+        const auto nextLine = commentLocations.empty() ? 0 : commentLocations.back().location.end.line + 1;
+        return !commentLocations.empty() && nextLine < codeLine && !isRequireLine(nextLine);
+    };
+    for (const auto& comment : sourceModule->commentLocations)
+    {
+        const auto line = comment.location.begin.line;
+        if (line >= codeLine)
+            break;
+        if (!commentLocations.empty() && line > commentLocations.back().location.end.line + 1)
+        {
+            if (isModuleComment())
+                break;
+            commentLocations.clear();
+        }
+        const bool isDirective = std::any_of(sourceModule->hotcomments.begin(), sourceModule->hotcomments.end(),
+            [&](const auto& directive)
+            {
+                return directive.location.begin == comment.location.begin;
+            });
+        if (!isDirective && !isRequireLine(line))
+            commentLocations.push_back(comment);
+    }
+    if (!isModuleComment())
+        return {};
+    return readComments(moduleName, **textDocument, commentLocations, /* includeAllComments= */ true);
+}
+
+std::vector<std::string> WorkspaceFolder::readComments(
+    const Luau::ModuleName& moduleName, const TextDocument& textDocument, const std::vector<Luau::Comment>& commentLocations, bool includeAllComments)
+{
     if (commentLocations.empty())
         return {};
+    if (commentSources)
+        commentSources->emplace_back(moduleName, commentLocations.front().location.begin);
 
     std::vector<std::string> comments{};
     for (auto& comment : commentLocations)
@@ -663,8 +915,8 @@ std::vector<std::string> WorkspaceFolder::getComments(const Luau::ModuleName& mo
         if (comment.type == Luau::Lexeme::Type::BrokenComment)
             continue;
 
-        auto commentText = textDocument->getText(
-            lsp::Range{textDocument->convertPosition(comment.location.begin), textDocument->convertPosition(comment.location.end)});
+        auto commentText = textDocument.getText(
+            lsp::Range{textDocument.convertPosition(comment.location.begin), textDocument.convertPosition(comment.location.end)});
 
         // Trim whitespace
         trim(commentText);
@@ -679,6 +931,10 @@ std::vector<std::string> WorkspaceFolder::getComments(const Luau::ModuleName& mo
             else if (commentText == "---")
             {
                 comments.emplace_back("\n");
+            }
+            else if (includeAllComments && !Luau::startsWith(commentText, "---"))
+            {
+                comments.emplace_back(commentText == "--" ? "\n" : commentText.substr(Luau::startsWith(commentText, "-- ") ? 3 : 2));
             }
         }
         else if (comment.type == Luau::Lexeme::Type::BlockComment)
@@ -727,12 +983,14 @@ std::vector<std::string> WorkspaceFolder::getComments(const Luau::ModuleName& mo
     return comments;
 }
 
-std::optional<std::string> WorkspaceFolder::getDocumentationForType(const Luau::TypeId ty)
+std::optional<std::string> WorkspaceFolder::getDocumentationForType(const Luau::TypeId ty, bool includeFunctionDetails)
 {
     auto followedTy = Luau::follow(ty);
     if (auto ftv = Luau::get<Luau::FunctionType>(followedTy); ftv && ftv->definition && ftv->definition->definitionModuleName)
     {
-        return printMoonwaveDocumentation(getComments(ftv->definition->definitionModuleName.value(), ftv->definition->definitionLocation));
+        auto comments = getComments(ftv->definition->definitionModuleName.value(), ftv->definition->definitionLocation);
+        return printMoonwaveDocumentation(
+            comments, includeFunctionDetails && !comments.empty() ? findFunctionDetails(followedTy) : FunctionDetails{});
     }
     else if (auto ttv = Luau::get<Luau::TableType>(followedTy); ttv && !ttv->definitionModuleName.empty())
     {

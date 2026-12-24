@@ -5,8 +5,10 @@
 #include "Luau/ToString.h"
 #include "Luau/VisitType.h"
 #include "LSP/LuauExt.hpp"
+#include "LSP/CommentReferences.hpp"
 #include "LSP/Utils.hpp"
 #include "LSP/DocumentationParser.hpp"
+#include "LSP/LuauDocumentation.hpp"
 
 // Prints a named table or non-table alias as its own definition. The options keep nested aliases unexpanded.
 static std::string toStringOwnFields(Luau::TypeId ty, Luau::ToStringOptions& opts)
@@ -296,6 +298,20 @@ static std::string toStringTypeFun(const std::string typeName, const Luau::TypeF
     return output;
 }
 
+/// Prints what a type name stands for, such as `type Name = { ... }`. A type declared by the game shows what it extends.
+static std::string toStringNamedType(const std::string& typeName, const Luau::TypeFun& typeFun, Luau::TypeId type, Luau::ToStringOptions& opts)
+{
+    if (auto externType = Luau::get<Luau::ExternType>(type); externType && externType->name == typeName)
+    {
+        // Every type extends the root type, so it isn't shown
+        auto parent = externType->parent ? Luau::get<Luau::ExternType>(Luau::follow(*externType->parent)) : nullptr;
+        return "type " + typeName + (parent && parent->parent ? " extends " + parent->name : "");
+    }
+    // A built-in type, such as `string`, has nothing else to show
+    auto definition = toStringOwnFields(type, opts);
+    return "type " + toStringTypeFun(typeName, typeFun) + (definition == typeName ? "" : " = " + definition);
+}
+
 struct DocumentationLocation
 {
     Luau::ModuleName moduleName;
@@ -315,12 +331,242 @@ static std::optional<DocumentationLocation> getPropertyDocumentationLocation(con
     return std::nullopt;
 }
 
+/// Prints the comments above a variable or property. If there are none, prints nothing, even if its type has documentation.
+static std::string printDocumentationAtLocation(WorkspaceFolder& workspace, const DocumentationLocation& location, Luau::TypeId type)
+{
+    auto comments = workspace.getComments(location.moduleName, location.location);
+    if (comments.empty())
+        return "";
+    return printMoonwaveDocumentation(comments, workspace.findFunctionDetails(type));
+}
+
+/// Prints what describes the module that a variable is declared with. If it isn't one, prints nothing.
+static std::string printRequiredModuleDocumentation(WorkspaceFolder& workspace, const DocumentationLocation& variable, Luau::TypeId type)
+{
+    // A module that is a function is described by that function
+    auto required =
+        Luau::get<Luau::FunctionType>(Luau::follow(type)) ? std::nullopt : workspace.findRequiredModule(variable.moduleName, variable.location);
+    if (!required)
+        return "";
+    auto documentation = printDocumentationAtLocation(workspace, variable, type);
+    return documentation.empty() ? printMoonwaveDocumentation(workspace.getModuleComments(*required)) : documentation;
+}
+
+static Luau::ToStringOptions createToStringOptions(const ClientConfiguration& config, const Luau::ScopePtr& scope)
+{
+    Luau::ToStringOptions opts;
+    opts.exhaustive = true;
+    opts.useLineBreaks = true;
+    opts.functionTypeArguments = true;
+    opts.hideNamedFunctionTypeParameters = false;
+    opts.hideTableKind = !config.hover.showTableKinds;
+    opts.hideTableAliasExpansions = true;
+    opts.declarationOrder = true;
+    opts.maxTypeLength = 16384;
+    opts.scope = scope;
+    return opts;
+}
+
+std::string WorkspaceFolder::hoverTypeInComment(
+    const Luau::ModuleName& moduleName, const CommentReference& reference, const ResolvedCommentType& resolved)
+{
+    auto type = Luau::follow(resolved.typeFun.type);
+    auto typeName = resolved.prefix ? *resolved.prefix + "." + reference.name : reference.name;
+    auto opts = createToStringOptions(client->getConfiguration(rootUri), resolved.scope);
+    auto contents = codeBlock("luau", toStringNamedType(typeName, resolved.typeFun, type, opts));
+
+    std::string documentation;
+    if (type->documentationSymbol)
+        documentation = printDocumentationForSymbol(*type->documentationSymbol).value_or("");
+    if (documentation.empty())
+        documentation = getDocumentationForType(type, /* includeFunctionDetails= */ true).value_or("");
+    if (documentation.empty())
+    {
+        auto prefix = resolved.prefix ? std::make_optional(Luau::AstName(resolved.prefix->c_str())) : std::nullopt;
+        documentation =
+            getDocumentationForTypeReference(moduleName, resolved.scope, prefix, reference.name, /* forAutocomplete= */ false).value_or("");
+    }
+
+    if (!documentation.empty())
+        contents += kDocumentationBreaker + documentation;
+    return contents;
+}
+
+std::string WorkspaceFolder::hoverValueInComment(
+    const Luau::ModuleName& moduleName, const Luau::ModulePtr& module, const CommentReference& reference, const ResolvedCommentValue& resolved)
+{
+    auto config = client->getConfiguration(rootUri);
+    auto type = resolved.type();
+    auto name = reference.fullName();
+    auto isProperty = !resolved.properties.empty();
+
+    std::string contents;
+    if (auto ftv = Luau::get<Luau::FunctionType>(type))
+    {
+        types::ToStringNamedFunctionOpts funcOpts;
+        funcOpts.hideTableKind = !config.hover.showTableKinds;
+        funcOpts.multiline = config.hover.multilineFunctionDefinitions;
+        funcOpts.hideSelf = reference.isMethod;
+        contents = types::toStringNamedFunction(module, ftv, name, resolved.scope, funcOpts);
+    }
+    else
+    {
+        auto typeString = showConstantFields(type, Luau::toString(type, createToStringOptions(config, resolved.scope)));
+        if (isProperty)
+        {
+            contents = name + ": " + typeString;
+            auto property = getPropertyDocumentationLocation(resolved.properties[0]);
+            if (auto value = property ? findConstantText(property->moduleName, property->location) : std::nullopt)
+                contents += " = " + *value;
+        }
+        else if (auto local = resolved.symbol.local)
+            contents = (local->isConst ? "const " : "local ") + name + ": " + typeString;
+        else
+            contents = "type " + name + " = " + typeString;
+    }
+    contents = codeBlock("luau", contents);
+
+    std::optional<DocumentationLocation> location;
+    if (isProperty)
+        location = getPropertyDocumentationLocation(resolved.properties[0]);
+    else if (resolved.symbol.local)
+        location = DocumentationLocation{moduleName, resolved.symbol.local->location};
+
+    auto symbol = isProperty ? resolved.properties[0].property.documentationSymbol : resolved.binding.documentationSymbol;
+    if (!symbol)
+        symbol = type->documentationSymbol;
+
+    // What is written above the variable or property is more specific than what describes its type
+    std::string documentation;
+    if (location)
+        documentation = printDocumentationAtLocation(*this, *location, type);
+    if (documentation.empty() && location && !isProperty)
+        documentation = printRequiredModuleDocumentation(*this, *location, type);
+    if (documentation.empty() && symbol)
+        documentation = printDocumentationForSymbol(*symbol).value_or("");
+    if (documentation.empty())
+        documentation = getDocumentationForType(type, /* includeFunctionDetails= */ true).value_or("");
+    if (documentation.empty())
+        documentation = printMoonwaveDocumentation({}, findFunctionDetails(type));
+
+    if (!documentation.empty())
+        contents += kDocumentationBreaker + documentation;
+    return contents;
+}
+
+std::string WorkspaceFolder::hoverFileInComment(const Uri& file)
+{
+    auto contents = inlineCode("./" + (rootUri.isAncestorOf(file) ? file.lexicallyRelative(rootUri) : file.filename()));
+    // A definitions file can't be checked like a script
+    if (findDefinitionsFile(file) || endsWith(file.path, ".d.luau"))
+        return contents;
+
+    // The script might not have been read yet, and the names in its comment are only colored once it is checked
+    auto moduleName = fileResolver.getModuleName(file);
+    checkStrict(moduleName, /* cancellationToken= */ nullptr, /* forAutocomplete: */ false);
+    if (auto comments = getModuleComments(moduleName); !comments.empty())
+        contents += kDocumentationBreaker + printMoonwaveDocumentation(comments);
+    return contents;
+}
+
+std::optional<lsp::Hover> WorkspaceFolder::hoverInComment(const Luau::ModuleName& moduleName, const Luau::SourceModule& sourceModule,
+    const Luau::ModulePtr& module, const TextDocument& textDocument, const Luau::Position& position)
+{
+    auto reference = findCommentReferenceAtPosition(sourceModule, textDocument, position);
+    if (!reference)
+        return std::nullopt;
+
+    if (reference->isFile)
+    {
+        auto file = findFileInComment(textDocument, *reference);
+        return file ? std::make_optional(lsp::Hover{{lsp::MarkupKind::Markdown, hoverFileInComment(*file)}}) : std::nullopt;
+    }
+    if (auto type = resolveCommentType(*module, *reference))
+        return lsp::Hover{{lsp::MarkupKind::Markdown, hoverTypeInComment(moduleName, *reference, *type)}};
+    if (auto value = resolveCommentValue(*module, *reference))
+        return lsp::Hover{{lsp::MarkupKind::Markdown, hoverValueInComment(moduleName, module, *reference, *value)}};
+    return std::nullopt;
+}
+
+std::vector<Luau::ScopePtr> WorkspaceFolder::findHoverScopes(
+    const lsp::HoverParams& params, const std::vector<std::pair<Luau::ModuleName, Luau::Position>>& sources)
+{
+    std::vector<Luau::ScopePtr> result;
+    auto add = [&](const Luau::ModuleName& moduleName, const Luau::Position& position)
+    {
+        if (auto module = getModule(moduleName, /* forAutocomplete: */ false))
+            if (auto scope = Luau::findScopeAtPosition(*module, position))
+                result.push_back(scope);
+    };
+    for (const auto& [moduleName, position] : sources)
+        if (!definitionsFileState.count(moduleName))
+            add(moduleName, position);
+
+    std::string packageName;
+    if (params.textDocument.uri == getStandardLibraryUri())
+    {
+        result.push_back(frontend.globals.globalScope);
+    }
+    else if (findDefinitionsFile(params.textDocument.uri, &packageName))
+    {
+        auto environment = getDefinitionsEnvironment(packageName);
+        // The runtime only has its own environment next to those of content and terrain
+        if (!environment && (!resolvedContentDefinitionsFiles.empty() || !resolvedTerrainDefinitionsFiles.empty()))
+            environment = RuntimeEnvironment;
+        result.push_back(environment ? frontend.getEnvironmentScope(*environment) : frontend.globals.globalScope);
+    }
+    else if (auto textDocument = fileResolver.getTextDocument(params.textDocument.uri))
+    {
+        add(fileResolver.getModuleName(params.textDocument.uri), textDocument->convertPosition(params.position));
+    }
+    return result;
+}
+
 std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params, const LSPCancellationToken& cancellationToken)
+{
+    std::vector<std::pair<Luau::ModuleName, Luau::Position>> sources;
+    commentSources = client->coloredHover ? &sources : nullptr;
+    // Also when cancelled, which throws
+    struct ResetSources
+    {
+        WorkspaceFolder& workspace;
+        ~ResetSources()
+        {
+            workspace.commentSources = nullptr;
+        }
+    } resetSources{*this};
+
+    // Checking a module again replaces its types, so start over instead of doing so halfway.
+    // Each attempt can reach further into the functions that are called.
+    constexpr int kMaxAttempts = 8;
+    std::optional<lsp::Hover> result;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt)
+    {
+        modulesMissingTypes.clear();
+        sources.clear();
+        result = computeHover(params, cancellationToken);
+        if (modulesMissingTypes.empty())
+            break;
+        for (const auto& moduleName : modulesMissingTypes)
+            frontend.markDirty(moduleName);
+    }
+
+    if (result && client->coloredHover)
+        result->contents.value = colorReferences(result->contents.value, findHoverScopes(params, sources));
+    return result;
+}
+
+std::optional<lsp::Hover> WorkspaceFolder::computeHover(const lsp::HoverParams& params, const LSPCancellationToken& cancellationToken)
 {
     auto config = client->getConfiguration(rootUri);
 
     if (!config.hover.enabled)
         return std::nullopt;
+
+    if (params.textDocument.uri == getStandardLibraryUri())
+        return hoverStandardLibrary(params);
+    if (findDefinitionsFile(params.textDocument.uri))
+        return hoverDefinitionsFile(params);
 
     auto moduleName = fileResolver.getModuleName(params.textDocument.uri);
     auto textDocument = fileResolver.getTextDocument(params.textDocument.uri);
@@ -338,8 +584,13 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
     if (!sourceModule)
         return std::nullopt;
 
+    for (const auto& directive : sourceModule->hotcomments)
+        if (directive.location.containsClosed(position))
+            if (auto contents = printDirectiveDocumentation(directive))
+                return lsp::Hover{{lsp::MarkupKind::Markdown, *contents}};
+
     if (Luau::isWithinComment(*sourceModule, position))
-        return std::nullopt;
+        return module ? hoverInComment(moduleName, *sourceModule, module, *textDocument, position) : std::nullopt;
 
     if (auto hover = platform->handleHover(*textDocument, *sourceModule, position))
         return hover;
@@ -593,16 +844,7 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
     if (!documentationSymbol)
         documentationSymbol = type.value()->documentationSymbol;
 
-    Luau::ToStringOptions opts;
-    opts.exhaustive = true;
-    opts.useLineBreaks = true;
-    opts.functionTypeArguments = true;
-    opts.hideNamedFunctionTypeParameters = false;
-    opts.hideTableKind = !config.hover.showTableKinds;
-    opts.hideTableAliasExpansions = true;
-    opts.declarationOrder = true;
-    opts.maxTypeLength = 16384;
-    opts.scope = scope;
+    auto opts = createToStringOptions(config, scope);
     // A declaration shows its own fields. Anything that only has the type shows its name.
     bool isDeclaration = typeAliasInformation || node->is<Luau::AstTypeTable>();
     std::string typeString = isDeclaration ? toStringOwnFields(*type, opts) : Luau::toString(*type, opts);
@@ -615,7 +857,7 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
     else if (typeAliasInformation)
     {
         auto [typeName, typeFun] = typeAliasInformation.value();
-        typeString = codeBlock("luau", "type " + toStringTypeFun(typeName, typeFun) + " = " + typeString);
+        typeString = codeBlock("luau", toStringNamedType(typeName, typeFun, *type, opts));
     }
     else if (tableKeyName)
     {
@@ -648,7 +890,7 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
             builder += name->value;
         else
             builder += Luau::getIdentifier(node->asExpr()).value;
-        builder += ": " + typeString;
+        builder += ": " + showConstantFields(*type, typeString);
         typeString = codeBlock("luau", builder);
     }
     else if (auto global = node->as<Luau::AstExprGlobal>())
@@ -678,24 +920,40 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
     }
     else
     {
+        // A constant in a table, such as a variant of an enum, shows its value
+        auto index = node->as<Luau::AstExprIndexName>();
+        typeString = showConstantFields(*type, typeString);
+        if (index && documentationLocation)
+            if (auto value = findConstantText(documentationLocation->moduleName, documentationLocation->location))
+                typeString = std::string(index->index.value) + ": " + typeString + " = " + *value;
         typeString = codeBlock("luau", typeString);
     }
 
     auto printLocationDocumentation = [&]()
     {
-        return documentationLocation ? printMoonwaveDocumentation(getComments(documentationLocation->moduleName, documentationLocation->location))
-                                     : std::string{};
+        return documentationLocation ? printDocumentationAtLocation(*this, *documentationLocation, *type) : std::string{};
     };
 
     std::string documentation = documentationLocationIsField ? printLocationDocumentation() : std::string{};
+    // The comment at the top of a required module describes it, unless the variable has its own
+    if ((exprOrLocal.getLocal() || node->as<Luau::AstExprLocal>()) && documentationLocation && !documentationLocationIsField)
+        documentation = printRequiredModuleDocumentation(*this, *documentationLocation, *type);
+    // What is written above a type alias is more specific than what describes the type it stands for
+    if (documentation.empty() && typeAliasInformation)
+        documentation = getDocumentationForAstNode(moduleName, node, scope).value_or("");
     if (documentation.empty() && documentationSymbol)
         documentation = printDocumentationForSymbol(*documentationSymbol).value_or("");
     if (documentation.empty())
-        documentation = getDocumentationForType(*type).value_or("");
+        documentation = getDocumentationForType(*type, /* includeFunctionDetails= */ true).value_or("");
     if (documentation.empty())
         documentation = getDocumentationForAstNode(moduleName, node, scope).value_or("");
     if (documentation.empty() && !documentationLocationIsField)
         documentation = printLocationDocumentation();
+    if (documentation.empty())
+        documentation = printMoonwaveDocumentation({}, findFunctionDetails(*type));
+    if (auto reference = node->as<Luau::AstTypeReference>(); documentation.empty() && reference && !reference->prefix)
+        if (frontend.globals.globalScope->lookupType(reference->name.value) && !lookupTypeLocation(*scope, reference->name.value))
+            documentation = getBuiltinTypeDocumentation(reference->name.value).value_or("");
 
     if (!documentation.empty())
     {

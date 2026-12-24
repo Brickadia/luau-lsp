@@ -572,6 +572,9 @@ static bool typeIsReturned(Luau::TypePackId returnType, Luau::TypeId ty)
 
 lsp::ReferenceResult WorkspaceFolder::references(const lsp::ReferenceParams& params, const LSPCancellationToken& cancellationToken)
 {
+    if (findDefinitionsFile(params.textDocument.uri))
+        return findReferencesOfDefinition(params, cancellationToken);
+
     auto moduleName = fileResolver.getModuleName(params.textDocument.uri);
     auto textDocument = fileResolver.getTextDocument(params.textDocument.uri);
     if (!textDocument)

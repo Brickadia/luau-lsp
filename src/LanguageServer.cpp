@@ -87,6 +87,22 @@ WorkspaceFolderPtr LanguageServer::findWorkspace(const lsp::DocumentUri& file, b
     return maybeInitialize(nullWorkspace);
 }
 
+WorkspaceFolderPtr LanguageServer::findWorkspaceForLookup(const lsp::DocumentUri& file)
+{
+    auto own = findWorkspace(file);
+    if (!endsWith(file.filename(), ".d.luau") || own->findDefinitionsFile(file))
+        return own;
+
+    // Any project can describe the standard library, which isn't inside one
+    if (file == getStandardLibraryUri() && !workspaceFolders.empty())
+        return findWorkspace(workspaceFolders.front()->rootUri);
+
+    for (auto& workspace : workspaceFolders)
+        if (findWorkspace(workspace->rootUri)->findDefinitionsFile(file))
+            return workspace;
+    return own;
+}
+
 lsp::ServerCapabilities LanguageServer::getServerCapabilities()
 {
     lsp::ServerCapabilities capabilities;
@@ -210,7 +226,7 @@ void LanguageServer::onRequest(const id_type& id, const std::string& method, std
     {
         ASSERT_PARAMS(baseParams, "textDocument/hover")
         auto params = baseParams->get<lsp::HoverParams>();
-        auto workspace = findWorkspace(params.textDocument.uri);
+        auto workspace = findWorkspaceForLookup(params.textDocument.uri);
         response = workspace->hover(params, cancellationToken);
     }
     else if (method == "textDocument/signatureHelp")
@@ -224,7 +240,7 @@ void LanguageServer::onRequest(const id_type& id, const std::string& method, std
     {
         ASSERT_PARAMS(baseParams, "textDocument/definition")
         auto params = baseParams->get<lsp::DefinitionParams>();
-        auto workspace = findWorkspace(params.textDocument.uri);
+        auto workspace = findWorkspaceForLookup(params.textDocument.uri);
         response = workspace->gotoDefinition(params, cancellationToken);
     }
     else if (method == "textDocument/typeDefinition")
@@ -238,7 +254,7 @@ void LanguageServer::onRequest(const id_type& id, const std::string& method, std
     {
         ASSERT_PARAMS(baseParams, "textDocument/references")
         auto params = baseParams->get<lsp::ReferenceParams>();
-        auto workspace = findWorkspace(params.textDocument.uri);
+        auto workspace = findWorkspaceForLookup(params.textDocument.uri);
         response = workspace->references(params, cancellationToken);
     }
     else if (method == "textDocument/rename")
@@ -696,6 +712,7 @@ lsp::InitializeResult LanguageServer::onInitialize(const lsp::InitializeParams& 
             InitializationOptions options = params.initializationOptions.value();
             if (options.workspaceTrusted.has_value())
                 client->workspaceTrusted = *options.workspaceTrusted;
+            client->coloredHover = options.coloredHover.value_or(false);
             if (!options.fflags.empty())
             {
                 registerFastFlags(

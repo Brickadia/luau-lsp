@@ -61,6 +61,9 @@ public:
 
     std::string buildRuntimeOverlayDefinitions(const std::unordered_set<std::string>& reservedTypeNames = {});
 
+    /// Finds the content definitions that a type in the runtime overlay was generated from.
+    std::vector<lsp::Location> gotoRuntimeOverlayType(const WorkspaceFolder& workspace, const std::string& typeName, const Uri& uri);
+
     void completeAssetIds(const WorkspaceFolder& workspace, const TextDocument& textDocument, const Luau::SourceModule& sourceModule,
         const Luau::ModulePtr& module, const Luau::ModulePtr& fallbackModule, Luau::Position position, const Uri& uri,
         std::vector<lsp::CompletionItem>& items, const std::vector<Luau::AstNode*>* preferredAncestry = nullptr);
@@ -259,6 +262,15 @@ private:
     std::unordered_map<std::string, ExternTypeMeta> externTypeMetas;
     std::unordered_map<std::string, TypeAliasMeta> typeAliasMetas;
     std::vector<RuntimeHookMeta> componentGlobalHooks;
+
+    struct OverlayTypeSource
+    {
+        std::string kind;
+        std::string id;
+    };
+
+    /// The content definition behind each type in the runtime overlay, by type name.
+    std::unordered_map<std::string, OverlayTypeSource> overlayTypeSources;
     std::unordered_map<std::string, AssetIdTarget> typeAliasTargets;
     std::unordered_map<PropertyKey, AssetIdTarget, PropertyKeyHash> propertyTargets;
     std::unordered_map<GlobalParamKey, AssetIdTarget, GlobalParamKeyHash> globalFunctionParamTargets;
@@ -306,6 +318,7 @@ private:
     std::optional<std::filesystem::path> findPackageInDirs(const std::vector<std::filesystem::path>& searchDirs, const std::string& depId);
 
     VisibleIdSet collectVisibleIds(const AssetIdTarget& target, const Uri& documentUri);
+    static std::vector<lsp::Location> toLspLocations(const WorkspaceFolder& workspace, const std::vector<DefinitionLocation>& locations);
 
     static std::vector<ExtractedDefinition> extractDefinitionsFromSource(const std::string& source);
 };

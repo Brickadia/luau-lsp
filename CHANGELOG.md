@@ -6,6 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Names of types, variables and functions written in single backticks inside comments, such as `` `Foo` ``, `` `Module.Foo` ``, `` `Enum.Color.Red` `` or `` `Foo:Method` ``, now support hover, go to definition and semantic highlighting. A type exported by a required module can be named without its prefix if only one such type has that name
+- Hovering a function now ends with a list of the errors it can raise, found from the calls to `error` and `assert` in its own code and in the functions it calls. An error is described by the comment above its message, or else by the message itself. `@error name | description` replaces the description of an error, or adds one that can't be found
+- Hovering a directive at the top of a file, such as `--!strict` or `--!native`, now explains what it does, with a link to Luau's documentation
+- Hovering a built-in type, such as `unknown`, now explains it
+- Hovering `error` now explains each level
+- Enums and their variants, such as `Enum.BrickMaterial.Plastic`, now have their own colors, in code and in comments
+- VS Code: names in backticks in the text of a hover now have the same colors as in code, taken from the active theme
+- Paths of scripts that start with `./`, in backticks inside comments, such as `` `./define/define.luau` ``, now open the script with go to definition, and hovering one shows the comment at the top of the script. The path can start from the folder of the comment's file or from any folder above it, up to the one that is open in the editor. In VS Code, they have the color of links
+- VS Code: code blocks that start with ```` ```luau ```` in `--` and `---` comments now have syntax highlighting, as they already did in `--[[ ]]` comments
+- VS Code: code blocks that start with ```` ```json ```` in `--` and `---` comments now have syntax highlighting too
+- VS Code: pressing Enter after a line of only brackets, such as `-- {`, now continues the comment in code blocks that name a language
+- Go to definition on a variable that holds a module, as in `local Module = require("./module")`, now opens the module's file
+- Hovering a variable that holds a module now shows the comment at the top of that module, if a blank line separates it from the code. It can be above or below the first `require` lines, and start with `--` or `---`
+- Constants, such as `BASE_SIZE`, now have the same color in comments as in code
+- Globals from Brickadia's definitions, such as `Enum` and `Vector3i`, are now colored as built in
+- VS Code: pressing Enter in a `---` or `--` comment now continues it on the next line, unless the line has no text
+- Hover and go to definition now also work inside the generated file that shows the standard library
+- Hovering a type generated from a content definition, such as a chat command's, now says which definition it is for
+- Hovering a type declared by the game now shows the type it extends, and hovering a type alias shows the comment above the alias
+- Hovering a constant in a table, such as `Errors.NotFound`, now shows its value, and hovering the table shows the values of all its constants
+
+### Changed
+
+- Documentation now lists parameters as code, so that their types are colored, with descriptions as comments. When hovering a function, their names and types come from the function itself, so `@param` is only needed to describe one. In a comment, the name and description can be separated by a pipe: `@param name | description`
+
+### Fixed
+
+- A line below a list in a comment is no longer shown as part of the last list item, unless it is indented further than the item
+- A `@param`, `@return`, `@error` or `@field` that continues on the next line no longer has the rest shown in the description. A blank line ends the tag
+- Go to definition now works for types, globals and members declared in a definitions file, such as `BrickType`. Names generated from a content definition, such as a chat command's arguments, go to that definition
+- Hover, go to definition and find references now work inside definitions files, such as on `Entity` in `Brickadia.d.luau`
+- Go to definition now works for Luau's standard library, such as `error`, `math.floor`, the type `string` and `("text"):format`. It opens a file of declarations with their documentation, which the language server writes to the user's temporary folder, or to their cache folder on Linux and macOS
+
 ## [1.71.0] - 2026-12-13
 
 ### Added

@@ -91,6 +91,7 @@
         ],
         "tokenTypes": {
           "meta.template.expression": "other",
+          "comment.line.double-dash.code-block": "other",
           "meta.template.expression string": "string",
           "meta.template.expression comment": "comment"
         }
@@ -106,10 +107,19 @@
         }
       }
     ],
+    "semanticTokenTypes": [
+      {
+        "id": "link",
+        "description": "The path of a script in a comment"
+      }
+    ],
     "semanticTokenScopes": [
       {
         "language": "luau",
         "scopes": {
+          "link": [
+            "markup.underline.link"
+          ],
           "variable.defaultLibrary.readonly": [
             "constant.language.global.luau"
           ],

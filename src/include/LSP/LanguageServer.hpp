@@ -30,8 +30,9 @@ struct InitializationOptions
 {
     std::unordered_map<std::string, std::string> fflags{};
     std::optional<bool> workspaceTrusted;
+    std::optional<bool> coloredHover;
 };
-NLOHMANN_DEFINE_OPTIONAL(InitializationOptions, fflags, workspaceTrusted)
+NLOHMANN_DEFINE_OPTIONAL(InitializationOptions, fflags, workspaceTrusted, coloredHover)
 
 class LanguageServer
 {
@@ -55,6 +56,8 @@ public:
     /// Finds the workspace which the file belongs to.
     /// If no workspace is found, the file is attached to the null workspace
     WorkspaceFolderPtr findWorkspace(const lsp::DocumentUri& file, bool shouldInitialize = true);
+    /// Finds the workspace that loaded a definitions file, as the file can be outside of it. Other files use `findWorkspace`.
+    WorkspaceFolderPtr findWorkspaceForLookup(const lsp::DocumentUri& file);
 
     void onRequest(const id_type& id, const std::string& method, std::optional<json> params);
     void onNotification(const std::string& method, std::optional<json> params);

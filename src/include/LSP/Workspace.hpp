@@ -13,6 +13,7 @@
 #include "LSP/WorkspaceFileResolver.hpp"
 #include "Luau/Common.h"
 #include "LSP/BrickadiaContent.hpp"
+#include "LSP/FunctionDetails.hpp"
 
 LUAU_FASTFLAG(LuauSolverV2)
 
@@ -28,6 +29,20 @@ struct Reference
         return moduleName == other.moduleName && location == other.location;
     }
 };
+
+struct CommentReference;
+struct ResolvedCommentType;
+struct ResolvedCommentValue;
+
+/// Where the declarations of the standard library are written
+const Uri& getStandardLibraryUri();
+std::string getWordAtPosition(const TextDocument& document, const Luau::Position& position);
+
+/// Starts the symbols of types that are built into Luau, such as `string`, in that file
+const std::string kBuiltinTypeSymbol = "@luau/type/";
+
+/// Whether scripts of one environment can use the definitions of the other. Each separate environment has its own definitions.
+bool isSameEnvironment(const std::optional<std::string>& a, const std::optional<std::string>& b);
 
 class WorkspaceFolder
 {
@@ -173,7 +188,8 @@ public:
     std::optional<std::string> printParameterDocumentationForSymbol(
         const Luau::DocumentationSymbol& symbol, size_t paramIndex, bool hasSelfArgName = false) const;
     std::vector<std::string> getComments(const Luau::ModuleName& moduleName, const Luau::Location& node);
-    std::optional<std::string> getDocumentationForType(const Luau::TypeId ty);
+    /// The details of a function are found by following its code, so leave them out when many types are documented at once.
+    std::optional<std::string> getDocumentationForType(const Luau::TypeId ty, bool includeFunctionDetails = false);
     std::optional<std::string> getDocumentationForTypeReference(const Luau::ModuleName& moduleName, const Luau::ScopePtr& scope,
         const std::optional<Luau::AstName>& prefix, const Luau::Name& typeName, bool forAutocomplete);
     std::optional<std::string> getDocumentationForAstNode(const Luau::ModuleName& moduleName, const Luau::AstNode* node, const Luau::ScopePtr scope);
@@ -226,6 +242,83 @@ public:
     {
         return name == "$NULL_WORKSPACE";
     };
+
+    // Documentation and lookups, by the file that implements them
+
+    // CommentReferences.cpp and Hover.cpp: names and paths in backticks inside comments
+    /// Finds the script that a comment names, such as `./define/define.luau`. The path can start from the folder of the comment's file
+    /// or from any folder above it, up to that of the workspace. The nearest one is used.
+    std::optional<Uri> findFileInComment(const TextDocument& textDocument, const CommentReference& reference) const;
+    std::optional<lsp::Hover> hoverInComment(const Luau::ModuleName& moduleName, const Luau::SourceModule& sourceModule,
+        const Luau::ModulePtr& module, const TextDocument& textDocument, const Luau::Position& position);
+    std::string hoverFileInComment(const Uri& file);
+    std::string hoverTypeInComment(const Luau::ModuleName& moduleName, const CommentReference& reference, const ResolvedCommentType& resolved);
+    std::string hoverValueInComment(
+        const Luau::ModuleName& moduleName, const Luau::ModulePtr& module, const CommentReference& reference, const ResolvedCommentValue& resolved);
+
+    // Hover.cpp
+    /// Makes the hover, which `hover` then colors. It can miss details of functions, see `modulesMissingTypes`.
+    std::optional<lsp::Hover> computeHover(const lsp::HoverParams& params, const LSPCancellationToken& cancellationToken);
+    /// Finds the scopes that the names in a hover can come from: first those of the comments that it shows, then the hovered one
+    std::vector<Luau::ScopePtr> findHoverScopes(
+        const lsp::HoverParams& params, const std::vector<std::pair<Luau::ModuleName, Luau::Position>>& sources);
+    /// Where the comments shown in a hover were written, so that the names in them can be found from there. Only set during a hover.
+    std::vector<std::pair<Luau::ModuleName, Luau::Position>>* commentSources = nullptr;
+
+    // DocumentationParser.cpp
+    /// Finds the comment at the top of a module that describes it, which can also start with two dashes.
+    /// It can come after the modules that are required first.
+    /// A blank line separates it from the code, as it otherwise describes the first statement.
+    std::vector<std::string> getModuleComments(const Luau::ModuleName& moduleName);
+    std::vector<std::string> readComments(const Luau::ModuleName& moduleName, const TextDocument& textDocument,
+        const std::vector<Luau::Comment>& commentLocations, bool includeAllComments);
+
+    // FunctionDetails.cpp
+    /// Finds the parameters of a function, and the errors it can raise from its own code and that of the functions it calls.
+    /// Finds nothing for other types, and for functions without code, such as those in a definitions file.
+    FunctionDetails findFunctionDetails(const Luau::TypeId ty);
+    /// Modules that were checked without keeping the types inside them, which `findFunctionDetails` needed
+    std::vector<Luau::ModuleName> modulesMissingTypes;
+    /// Finds the module that a local variable is declared with, as in `local Module = require("./module")`
+    std::optional<Luau::ModuleName> findRequiredModule(const Luau::ModuleName& moduleName, const Luau::Location& nameLocation);
+    /// The literal that a table field or local variable always holds, as it is written in the code
+    std::optional<std::string> findConstantText(const Luau::ModuleName& moduleName, const Luau::Location& nameLocation);
+    /// Adds the values of constants to the printed fields of a table, such as `NotFound: string = "Not found."`
+    std::string showConstantFields(const Luau::TypeId type, const std::string& printedType);
+    std::string getSourceText(const Luau::ModuleName& moduleName, const Luau::Location& location);
+
+    // DefinitionsFile.cpp: files that are loaded as definitions, which can't be looked up like a script
+    struct Declaration
+    {
+        std::string packageName;
+        Luau::AstStat* stat;
+        Luau::Location nameLocation;
+    };
+    const DefinitionsFileState* findDefinitionsFile(const Uri& uri, std::string* packageName = nullptr) const;
+    /// The environment of the scripts that a definitions file is for
+    std::optional<std::string> getDefinitionsEnvironment(const std::string& packageName) const;
+    /// Finds what declares a type or a global in the definitions files of an environment
+    std::optional<Declaration> findDeclaration(const std::optional<std::string>& environment, const std::string& name, bool isType) const;
+    /// Finds where a definitions file declares a type or a global that the given module can use
+    std::vector<lsp::Location> findDeclaredLocations(const TextDocument& textDocument, const std::string& name, bool isType);
+    std::optional<lsp::Hover> hoverDefinitionsFile(const lsp::HoverParams& params);
+    lsp::DefinitionResult gotoDefinitionInDefinitionsFile(const lsp::DefinitionParams& params);
+    lsp::ReferenceResult findReferencesOfDefinition(const lsp::ReferenceParams& params, const LSPCancellationToken& cancellationToken);
+    /// Converts a location in a module, which may be a definitions file
+    std::vector<lsp::Location> resolveModuleLocation(const Luau::ModuleName& moduleName, const Luau::Location& location, const Uri& requestedFrom);
+
+    // StandardLibrary.cpp: Luau has no file that declares its standard library, so one is written to look things up in
+    void loadStandardLibrary();
+    std::vector<lsp::Location> gotoStandardLibrary(const std::optional<Luau::DocumentationSymbol>& documentationSymbol);
+    std::optional<lsp::Hover> hoverStandardLibrary(const lsp::HoverParams& params);
+    lsp::DefinitionResult gotoDefinitionInStandardLibrary(const lsp::DefinitionParams& params);
+    /// Filled when something in the standard library is first looked up
+    std::unordered_map<Luau::DocumentationSymbol, lsp::Range> standardLibraryLocations;
+    std::string standardLibraryText;
+
+    // GotoDefinition.cpp
+    std::vector<lsp::Location> findTypeReferenceLocations(
+        const TextDocument& textDocument, const Luau::ScopePtr& scope, const std::optional<std::string>& prefix, const std::string& name);
 };
 
 void throwIfCancelled(const LSPCancellationToken& cancellationToken);

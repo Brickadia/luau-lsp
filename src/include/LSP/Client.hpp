@@ -37,6 +37,8 @@ struct Client
     ClientConfiguration globalConfig{};
     /// Whether the active VS Code workspace is trusted (false in Restricted Mode).
     bool workspaceTrusted = true;
+    /// Whether the client can color names in the text of a hover, see `colorReferences`
+    bool coloredHover = false;
 
     virtual ClientConfiguration getConfiguration(const lsp::DocumentUri& uri) = 0;
 
