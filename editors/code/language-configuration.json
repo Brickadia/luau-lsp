@@ -45,6 +45,22 @@
   },
 
   "onEnterRules": [
+    // Continue a comment on the next line. Pressing Enter on a line without any text ends it.
+    {
+      "beforeText": "^\\s*---(?!-)\\s*\\S",
+      "action": {
+        "indent": "none",
+        "appendText": "--- "
+      }
+    },
+    // Not for directives such as `--!strict`, block comments and lines of dashes
+    {
+      "beforeText": "^\\s*--(?![-!\\[])\\s*\\S",
+      "action": {
+        "indent": "none",
+        "appendText": "-- "
+      }
+    },
     {
       "beforeText": "^\\s*(?:local\\s+)?function\\s*[\\w.:]*\\s*\\([^)]*\\)\\s*$",
       "afterText": "^\\s*end\\b",
