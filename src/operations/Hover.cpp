@@ -391,6 +391,11 @@ std::optional<lsp::Hover> WorkspaceFolder::computeHover(const lsp::HoverParams& 
     if (!config.hover.enabled)
         return std::nullopt;
 
+    if (params.textDocument.uri == getStandardLibraryUri())
+        return hoverStandardLibrary(params);
+    if (findDefinitionsFile(params.textDocument.uri))
+        return hoverDefinitionsFile(params);
+
     auto moduleName = fileResolver.getModuleName(params.textDocument.uri);
     auto textDocument = fileResolver.getTextDocument(params.textDocument.uri);
     if (!textDocument)

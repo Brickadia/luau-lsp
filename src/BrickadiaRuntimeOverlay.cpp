@@ -366,6 +366,8 @@ std::string BrickadiaContentIndex::mapSchemaFieldToLuauType(const std::string& t
 
 std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::unordered_set<std::string>& reservedTypeNames)
 {
+    overlayTypeSources.clear();
+
     if (runtimeContentRegistries.empty())
         return {};
 
@@ -869,7 +871,10 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
         const auto& structHierarchy = structIt->second;
 
         for (const std::string& id : structHierarchy.sortedIds)
+        {
             structTypeNames[id] = allocateRuntimeTypeName(id, /*needsKindType=*/false, leafCounts, usedTypeNames, nextSuffixByBase);
+            overlayTypeSources[structTypeNames[id]] = {structDefsById.at(id).kind, id};
+        }
 
         // Iterative post-order traversal so deeply nested structs cannot overflow the call stack.
         std::unordered_set<std::string> visited;
@@ -995,6 +1000,12 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
         out += ">\n";
     };
 
+    // Describes a generated type, whose name doesn't say which content it is for
+    auto emitTypeDocumentation = [&](const std::string& description, const std::string& kind, const std::string& id)
+    {
+        out += "--- " + description + " " + kind + " `" + escapeLuauStringLiteral(id) + "`.\n";
+    };
+
     auto emitInstanceExternType = [&](const KindHierarchy& hierarchy, const std::string& id, const std::string& typeName,
                                       std::string_view baseInstance, const std::unordered_map<std::string, std::string>& emittedTypeNames,
                                       bool readOnlyFields)
@@ -1038,13 +1049,18 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
             const ExtractedDefinition& def = compDefs.at(id);
             const bool hasKind = !def.isAbstract;
             const std::string typeName = allocateRuntimeTypeName(id, hasKind, leafCounts, usedTypeNames, nextSuffixByBase);
+            overlayTypeSources[typeName] = {def.kind, id};
+            if (hasKind)
+                overlayTypeSources[typeName + "Type"] = {def.kind, id};
 
+            emitTypeDocumentation("An instance of the", "Component", id);
             emitInstanceExternType(compHierarchy, id, typeName, "ScriptComponent", compTypeNames, /*readOnlyFields=*/false);
             compTypeNames[id] = typeName;
 
             if (hasKind)
             {
                 const std::string kindName = typeName + "Type";
+                emitTypeDocumentation("The", "Component", id);
                 out += "declare extern type " + kindName + " extends ComponentType with\n";
                 out += "\t--- Attaches a component of this type immediately, bypassing trust and undo. Returns the existing one when already attached, nil when refused.\n";
                 out += "\t--- @param brick The brick to attach the component to.\n";
@@ -1101,9 +1117,13 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
 
             const ExtractedDefinition& def = defs.at(id);
             const std::string typeName = allocateRuntimeTypeName(id, hasKindType, leafCounts, usedTypeNames, nextSuffixByBase);
+            overlayTypeSources[typeName] = {def.kind, id};
+            if (hasKindType)
+                overlayTypeSources[typeName + "Type"] = {def.kind, id};
 
             if (reg.recordFields)
             {
+                emitTypeDocumentation(reg.subName == "ChatCommand" ? "The arguments of the" : "The fields of the", reg.subName, id);
                 out += "export type " + typeName + " = {\n";
                 for (const ExtractedFieldSpec& f : hierarchy.accumulatedFieldsById.at(id))
                 {
@@ -1114,6 +1134,7 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
             }
             else
             {
+                emitTypeDocumentation("An instance of the", reg.subName, id);
                 emitInstanceExternType(hierarchy, id, typeName, reg.instanceType, typeNames, reg.readOnlyFields);
             }
             typeNames[id] = typeName;
@@ -1127,6 +1148,7 @@ std::string BrickadiaContentIndex::buildRuntimeOverlayDefinitions(const std::uno
                 else
                 {
                     const std::string kindName = typeName + "Type";
+                    emitTypeDocumentation("The", reg.subName, id);
                     out += "declare extern type " + kindName + " extends " + reg.fallbackType + " with\n";
                     std::unordered_set<std::string> emittedMembers;
                     if (!reg.phantomField.empty())

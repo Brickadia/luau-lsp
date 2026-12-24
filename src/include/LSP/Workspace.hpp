@@ -30,6 +30,16 @@ struct Reference
     }
 };
 
+/// Where the declarations of the standard library are written
+const Uri& getStandardLibraryUri();
+std::string getWordAtPosition(const TextDocument& document, const Luau::Position& position);
+
+/// Starts the symbols of types that are built into Luau, such as `string`, in that file
+const std::string kBuiltinTypeSymbol = "@luau/type/";
+
+/// Whether scripts of one environment can use the definitions of the other. Each separate environment has its own definitions.
+bool isSameEnvironment(const std::optional<std::string>& a, const std::optional<std::string>& b);
+
 class WorkspaceFolder
 {
 public:
@@ -256,6 +266,39 @@ public:
     /// Adds the values of constants to the printed fields of a table, such as `NotFound: string = "Not found."`
     std::string showConstantFields(const Luau::TypeId type, const std::string& printedType);
     std::string getSourceText(const Luau::ModuleName& moduleName, const Luau::Location& location);
+
+    // DefinitionsFile.cpp: files that are loaded as definitions, which can't be looked up like a script
+    struct Declaration
+    {
+        std::string packageName;
+        Luau::AstStat* stat;
+        Luau::Location nameLocation;
+    };
+    const DefinitionsFileState* findDefinitionsFile(const Uri& uri, std::string* packageName = nullptr) const;
+    /// The environment of the scripts that a definitions file is for
+    std::optional<std::string> getDefinitionsEnvironment(const std::string& packageName) const;
+    /// Finds what declares a type or a global in the definitions files of an environment
+    std::optional<Declaration> findDeclaration(const std::optional<std::string>& environment, const std::string& name, bool isType) const;
+    /// Finds where a definitions file declares a type or a global that the given module can use
+    std::vector<lsp::Location> findDeclaredLocations(const TextDocument& textDocument, const std::string& name, bool isType);
+    std::optional<lsp::Hover> hoverDefinitionsFile(const lsp::HoverParams& params);
+    lsp::DefinitionResult gotoDefinitionInDefinitionsFile(const lsp::DefinitionParams& params);
+    lsp::ReferenceResult findReferencesOfDefinition(const lsp::ReferenceParams& params, const LSPCancellationToken& cancellationToken);
+    /// Converts a location in a module, which may be a definitions file
+    std::vector<lsp::Location> resolveModuleLocation(const Luau::ModuleName& moduleName, const Luau::Location& location, const Uri& requestedFrom);
+
+    // StandardLibrary.cpp: Luau has no file that declares its standard library, so one is written to look things up in
+    void loadStandardLibrary();
+    std::vector<lsp::Location> gotoStandardLibrary(const std::optional<Luau::DocumentationSymbol>& documentationSymbol);
+    std::optional<lsp::Hover> hoverStandardLibrary(const lsp::HoverParams& params);
+    lsp::DefinitionResult gotoDefinitionInStandardLibrary(const lsp::DefinitionParams& params);
+    /// Filled when something in the standard library is first looked up
+    std::unordered_map<Luau::DocumentationSymbol, lsp::Range> standardLibraryLocations;
+    std::string standardLibraryText;
+
+    // GotoDefinition.cpp
+    std::vector<lsp::Location> findTypeReferenceLocations(
+        const TextDocument& textDocument, const Luau::ScopePtr& scope, const std::optional<std::string>& prefix, const std::string& name);
 };
 
 void throwIfCancelled(const LSPCancellationToken& cancellationToken);

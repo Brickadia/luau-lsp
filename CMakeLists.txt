@@ -62,6 +62,7 @@ target_sources(Luau.LanguageServer PRIVATE
         src/DocumentationParser.cpp
         src/FunctionDetails.cpp
         src/LuauDocumentation.cpp
+        src/StandardLibrary.cpp
         src/LuauExt.cpp
         src/LuauFileUtils.cpp
         src/IostreamHelpers.cpp
@@ -80,6 +81,7 @@ target_sources(Luau.LanguageServer PRIVATE
         src/operations/DocumentLink.cpp
         src/operations/ColorProvider.cpp
         src/operations/GotoDefinition.cpp
+        src/operations/DefinitionsFile.cpp
         src/operations/Hover.cpp
         src/operations/SignatureHelp.cpp
         src/operations/References.cpp

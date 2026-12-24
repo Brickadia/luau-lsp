@@ -1588,6 +1588,33 @@ local _ = _exec; local _ = helpers
     CHECK(keyHover->contents.value.find("ComponentType?") != std::string::npos);
 }
 
+TEST_CASE("generated_types_and_their_aliases_are_documented_on_hover")
+{
+    BrickadiaContentFixture f("mymod", ".types", kSharedRuntimeDefs);
+    f.tempDir.write_child("mymod/Meta/Bundle.json", R"({"type":"Mod","modId":"mymod","dependencies":[]})");
+    f.openDoc("mymod/define/define.luau", R"(
+        Content.Component.Define("mymod:wip", { fields = { { name = "count", type = "integer" } } })
+    )");
+
+    Uri uri = f.openDoc("mymod/server/alias.luau", R"(--!strict
+--- My own words.
+type Mine = WipType
+type Plain = WipType
+local a: Mine?, b: Plain?, c: Wip?
+)");
+    auto hover = [&](size_t line, size_t character)
+    {
+        auto result = f.workspace->hover(lsp::HoverParams{lsp::TextDocumentIdentifier{uri}, lsp::Position{line, character}}, nullptr);
+        return result ? result->contents.value : "";
+    };
+
+    CHECK_EQ(hover(2, 13), codeBlock("luau", "type WipType extends ComponentType") + kDocumentationBreaker + "The Component `mymod:wip`.\n");
+    CHECK_EQ(hover(4, 9), codeBlock("luau", "type Mine = WipType") + kDocumentationBreaker + "My own words.\n");
+    CHECK_EQ(hover(4, 19), codeBlock("luau", "type Plain = WipType") + kDocumentationBreaker + "The Component `mymod:wip`.\n");
+    CHECK_EQ(
+        hover(4, 30), codeBlock("luau", "type Wip extends ScriptComponent") + kDocumentationBreaker + "An instance of the Component `mymod:wip`.\n");
+}
+
 TEST_CASE("brickadia_prefab_content_define_and_get")
 {
     BrickadiaContentFixture f("mymod", ".types", kSharedRuntimeDefs);
@@ -2320,6 +2347,200 @@ TEST_CASE("review_fix_regressions")
         CHECK(changed);
         const std::string overlayAfter = f.workspace->brickadiaContent.buildRuntimeOverlayDefinitions();
         CHECK(overlayAfter.find("FolderComp") == std::string::npos);
+    }
+}
+
+TEST_CASE("go_to_definition_of_names_in_definitions_files")
+{
+    const std::string runtimeDefs = R"(
+declare extern type Object with end
+declare extern type Asset extends Object with
+    read name: string
+end
+declare extern type Player extends Object with end
+declare extern type ScriptComponent extends Object with end
+declare extern type ComponentType extends Asset with end
+declare extern type BrickType extends Asset with
+    read halfSize: number
+end
+export type Shared = { runtime: number }
+export type Notification<T> = { read Observe: (self: Notification<T>, handler: (event: T) -> ()) -> () }
+export type InputPort<T> = {}
+export type OutputPort<T> = {}
+export type ChatCommandCalledEvent<T = { read [string]: any }> = { read args: T }
+declare extern type ChatCommandType extends Asset with
+    read Called: Notification<ChatCommandCalledEvent>
+end
+declare brick: BrickType
+declare function makeBrick(): BrickType
+declare Content: {
+    read ChatCommand: { Get: (id: string) -> ChatCommandType?, All: () -> {ChatCommandType} },
+    read Component: { Get: (id: string) -> ComponentType?, All: () -> {ComponentType} },
+}
+)";
+    BrickadiaContentFixture f("mymod", ".types", runtimeDefs);
+    f.tempDir.write_child("mymod/bundle.json", R"({"modId":"mymod","dependencies":[]})");
+    f.openDoc("define/define.luau", R"(
+        Content.ChatCommand.Define("mymod:brick", { fields = { { name = "size", type = "integer" } } })
+    )");
+    f.workspace->refreshRuntimeContentOverlay();
+
+    int documents = 0;
+    auto check = [&](const std::string& sourceWithPipe, const std::string& file, const std::string& declaration)
+    {
+        CAPTURE(sourceWithPipe);
+        auto [source, marker] = sourceWithMarker(sourceWithPipe);
+        const Uri uri = f.openDoc("server/goto" + std::to_string(documents++) + ".luau", source);
+        auto result = f.workspace->gotoDefinition(lsp::DefinitionParams{lsp::TextDocumentIdentifier{uri}, marker}, nullptr);
+        REQUIRE_EQ(result.size(), 1);
+        CHECK_EQ(result[0].uri.filename(), file);
+
+        std::string text = runtimeDefs;
+        if (file == "define.luau")
+            text = f.workspace->fileResolver.getTextDocument(result[0].uri)->getText();
+        CHECK_NE(Luau::split(text, '\n').at(result[0].range.start.line).find(declaration), std::string::npos);
+    };
+
+    check("local x: Brick|Type? = nil", "Brickadia.d.luau", "declare extern type BrickType");
+    check("local x: Sha|red? = nil", "Brickadia.d.luau", "export type Shared");
+    check("local x = bri|ck", "Brickadia.d.luau", "declare brick");
+    check("local x = make|Brick()", "Brickadia.d.luau", "declare function makeBrick");
+    check("local x = Con|tent.ChatCommand", "Brickadia.d.luau", "declare Content");
+    check("local x = brick.half|Size", "Brickadia.d.luau", "read halfSize");
+
+    // Types generated from a content definition go to that definition
+    check("local x: Mymod|Brick? = nil", "define.luau", "mymod:brick");
+    check("local x: Brick|Type? = nil", "Brickadia.d.luau", "declare extern type BrickType");
+}
+
+TEST_CASE("names_inside_a_definitions_file_can_be_looked_up")
+{
+    const std::string runtimeDefs = R"(
+--- The root of everything.
+declare extern type Object with
+    --- Whether it exists.
+    read alive: boolean
+end
+--- Has a position. See `Object`.
+declare extern type Entity extends Object with
+    read owner: Object?
+    --- Moves it.
+    function Move(self, to: Offset): Entity
+end
+--- A distance.
+export type Offset = number
+export type Box<T> = { value: T }
+--- Makes one.
+declare function makeEntity(at: Offset): Box<Entity>
+declare Game: { read first: Entity }
+)";
+    BrickadiaContentFixture f("mymod", ".types", runtimeDefs);
+    const Uri uri = Uri::file(f.tempDir.path() + "/.types/Brickadia.d.luau");
+    const auto lines = Luau::split(runtimeDefs, '\n');
+
+    // Looks up the name at the pipe. Expects a line of its hover, its documentation, and the line that declares it.
+    auto check = [&](std::string lineWithPipe, const std::string& contents, const std::string& documentation, const std::string& declaration)
+    {
+        CAPTURE(lineWithPipe);
+        const size_t column = lineWithPipe.find('|');
+        lineWithPipe.erase(column, 1);
+        size_t line = 0;
+        while (line < lines.size() && lines[line] != lineWithPipe)
+            ++line;
+        REQUIRE_LT(line, lines.size());
+        const lsp::Position position{line, column};
+
+        auto hover = f.workspace->hover(lsp::HoverParams{lsp::TextDocumentIdentifier{uri}, position}, nullptr);
+        REQUIRE(hover);
+        CAPTURE(hover->contents.value);
+        CHECK_NE(hover->contents.value.find("\n" + contents + "\n"), std::string::npos);
+        CHECK_NE(hover->contents.value.find(documentation), std::string::npos);
+
+        auto definition = f.workspace->gotoDefinition(lsp::DefinitionParams{lsp::TextDocumentIdentifier{uri}, position}, nullptr);
+        REQUIRE_EQ(definition.size(), 1);
+        if (definition[0].uri == getStandardLibraryUri())
+        {
+            auto text = Luau::FileUtils::readFile(definition[0].uri.fsPath());
+            REQUIRE(text);
+            CHECK_EQ(Luau::split(*text, '\n').at(definition[0].range.start.line), declaration);
+            return;
+        }
+        CHECK_EQ(lines.at(definition[0].range.start.line), declaration);
+    };
+
+    const std::string object = "declare extern type Object with";
+    const std::string entity = "declare extern type Entity extends Object with";
+    check("declare extern type Entity extends Obj|ect with", "type Object", "The root of everything.", object);
+    check("declare extern type Ent|ity extends Object with", "type Entity extends Object", "Has a position.", entity);
+    check("    read owner: Obj|ect?", "type Object", "The root of everything.", object);
+    check("    read al|ive: boolean", "read alive: boolean", "Whether it exists.", "    read alive: boolean");
+    check("    read alive: bool|ean", "type boolean", "Either `true` or `false`.", "type boolean");
+    check("    function Move(self, t|o: Offset): Entity", "to: Offset", "", "    function Move(self, to: Offset): Entity");
+    check("    function Move(self, to: Off|set): Entity", "export type Offset = number", "A distance.", "export type Offset = number");
+    check("    function Mo|ve(self, to: Offset): Entity", "function Move(self, to: Offset): Entity", "Moves it.",
+        "    function Move(self, to: Offset): Entity");
+    check("declare function makeEntity(at: Offset): Box<Ent|ity>", "type Entity extends Object", "Has a position.", entity);
+    check("declare function make|Entity(at: Offset): Box<Entity>", "declare function makeEntity(at: Offset): Box<Entity>", "Makes one.",
+        "declare function makeEntity(at: Offset): Box<Entity>");
+    check("declare Game: { read first: Ent|ity }", "type Entity extends Object", "Has a position.", entity);
+}
+
+TEST_CASE("references_of_names_in_a_definitions_file_include_scripts")
+{
+    BrickadiaContentFixture f("mymod", ".types", R"(
+declare extern type Object with end
+declare extern type Entity extends Object with
+    read owner: Object?
+    function Move(self): Entity
+end
+declare extern type Other extends Object with
+    function Move(self): Other
+end
+declare function makeEntity(): Entity
+)");
+    const Uri uri = Uri::file(f.tempDir.path() + "/.types/Brickadia.d.luau");
+    const Uri script = f.openDoc("server/a.luau", R"(
+local entity: Entity = makeEntity()
+entity:Move()
+print(entity.owner)
+local function other(x: Other) x:Move() end
+)");
+    f.workspace->frontend.parse(f.workspace->fileResolver.getModuleName(script));
+
+    // Expects the lines of the references in the definitions file, and in the script
+    auto check = [&](size_t line, size_t column, std::vector<size_t> inDefinitions, std::vector<size_t> inScript)
+    {
+        lsp::ReferenceParams params;
+        params.textDocument = lsp::TextDocumentIdentifier{uri};
+        params.position = lsp::Position{line, column};
+        params.context.includeDeclaration = true;
+        auto result = f.workspace->references(params, nullptr);
+        REQUIRE(result);
+        std::vector<size_t> definitions, scripts;
+        for (const auto& location : *result)
+            (location.uri == script ? scripts : definitions).push_back(location.range.start.line);
+        std::sort(definitions.begin(), definitions.end());
+        std::sort(scripts.begin(), scripts.end());
+        CHECK_EQ(definitions, inDefinitions);
+        CHECK_EQ(scripts, inScript);
+    };
+
+    check(2, 21, {2, 4, 9}, {1});   // Entity
+    check(2, 36, {1, 2, 3, 6}, {}); // Object
+    check(4, 14, {4}, {2});         // Entity.Move, but not Other.Move
+    check(3, 10, {3}, {3});         // Entity.owner
+    check(9, 18, {9}, {1});         // makeEntity
+}
+
+TEST_CASE("go_to_definition_of_a_type_uses_the_definitions_of_the_environment")
+{
+    BrickadiaContentFixture f("mymod", ".types", "export type OnlyInRuntime = number\n");
+    for (const auto& [path, expected] : {std::pair{"server/a.luau", 1}, std::pair{"define/a.luau", 0}})
+    {
+        auto [source, marker] = sourceWithMarker("local x: OnlyIn|Runtime = 1");
+        const Uri uri = f.openDoc(path, source);
+        auto result = f.workspace->gotoDefinition(lsp::DefinitionParams{lsp::TextDocumentIdentifier{uri}, marker}, nullptr);
+        CHECK_EQ(result.size(), expected);
     }
 }
 

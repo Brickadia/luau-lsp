@@ -12,7 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Hovering a directive at the top of a file, such as `--!strict` or `--!native`, now explains what it does, with a link to Luau's documentation
 - Hovering a built-in type, such as `unknown`, now explains it
 - Hovering `error` now explains each level
+- Go to definition on a variable that holds a module, as in `local Module = require("./module")`, now opens the module's file
 - Hovering a variable that holds a module now shows the comment at the top of that module, if a blank line separates it from the code. It can be above or below the first `require` lines, and start with `--` or `---`
+- Hover and go to definition now also work inside the generated file that shows the standard library
+- Hovering a type generated from a content definition, such as a chat command's, now says which definition it is for
 - Hovering a type declared by the game now shows the type it extends, and hovering a type alias shows the comment above the alias
 - Hovering a constant in a table, such as `Errors.NotFound`, now shows its value, and hovering the table shows the values of all its constants
 
@@ -24,6 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - A line below a list in a comment is no longer shown as part of the last list item, unless it is indented further than the item
 - A `@param`, `@return`, `@error` or `@field` that continues on the next line no longer has the rest shown in the description. A blank line ends the tag
+- Go to definition now works for types, globals and members declared in a definitions file, such as `BrickType`. Names generated from a content definition, such as a chat command's arguments, go to that definition
+- Hover, go to definition and find references now work inside definitions files, such as on `Entity` in `Brickadia.d.luau`
+- Go to definition now works for Luau's standard library, such as `error`, `math.floor`, the type `string` and `("text"):format`. It opens a file of declarations with their documentation, which the language server writes to the user's temporary folder, or to their cache folder on Linux and macOS
 
 ## [1.71.0] - 2026-12-13
 

@@ -1048,9 +1048,31 @@ std::vector<lsp::Location> BrickadiaContentIndex::gotoDefinitionAssetId(const Wo
     if (locIt == visible.locations.end())
         return {};
 
+    return toLspLocations(workspace, locIt->second);
+}
+
+std::vector<lsp::Location> BrickadiaContentIndex::gotoRuntimeOverlayType(
+    const WorkspaceFolder& workspace, const std::string& typeName, const Uri& uri)
+{
+    auto sourceIt = overlayTypeSources.find(typeName);
+    if (sourceIt == overlayTypeSources.end())
+        return {};
+
+    AssetIdTarget target;
+    target.name = sourceIt->second.kind;
+    auto visible = collectVisibleIds(target, uri);
+    auto locIt = visible.locations.find(sourceIt->second.id);
+    if (locIt == visible.locations.end())
+        return {};
+
+    return toLspLocations(workspace, locIt->second);
+}
+
+std::vector<lsp::Location> BrickadiaContentIndex::toLspLocations(const WorkspaceFolder& workspace, const std::vector<DefinitionLocation>& locations)
+{
     std::vector<lsp::Location> results;
-    results.reserve(locIt->second.size());
-    for (const DefinitionLocation& defLoc : locIt->second)
+    results.reserve(locations.size());
+    for (const DefinitionLocation& defLoc : locations)
     {
         const Uri targetUri = Uri::file(defLoc.filePath);
         lsp::Range range;

@@ -340,6 +340,9 @@ static Uri resolveFileUri(const Uri& rootUri, const std::string& file)
 
 bool WorkspaceFolder::isDefinitionFile(const Uri& path, const std::optional<ClientConfiguration>& givenConfig) const
 {
+    if (path == getStandardLibraryUri())
+        return true;
+
     for (const auto* files : {&resolvedDefinitionsFiles, &resolvedContentDefinitionsFiles, &resolvedTerrainDefinitionsFiles})
     {
         for (const auto& [_, file] : *files)
