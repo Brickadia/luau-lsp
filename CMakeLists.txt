@@ -60,6 +60,8 @@ target_sources(Luau.LanguageServer PRIVATE
         src/TextDocument.cpp
         src/Client.cpp
         src/DocumentationParser.cpp
+        src/FunctionDetails.cpp
+        src/LuauDocumentation.cpp
         src/LuauExt.cpp
         src/LuauFileUtils.cpp
         src/IostreamHelpers.cpp

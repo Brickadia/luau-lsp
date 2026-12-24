@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Hovering a function now ends with a list of the errors it can raise, found from the calls to `error` and `assert` in its own code and in the functions it calls. An error is described by the comment above its message, or else by the message itself. `@error name | description` replaces the description of an error, or adds one that can't be found
+- Hovering a directive at the top of a file, such as `--!strict` or `--!native`, now explains what it does, with a link to Luau's documentation
+- Hovering a built-in type, such as `unknown`, now explains it
+- Hovering `error` now explains each level
+- Hovering a variable that holds a module now shows the comment at the top of that module, if a blank line separates it from the code. It can be above or below the first `require` lines, and start with `--` or `---`
+- Hovering a type declared by the game now shows the type it extends, and hovering a type alias shows the comment above the alias
+- Hovering a constant in a table, such as `Errors.NotFound`, now shows its value, and hovering the table shows the values of all its constants
+
+### Changed
+
+- Documentation now lists parameters as code, so that their types are colored, with descriptions as comments. When hovering a function, their names and types come from the function itself, so `@param` is only needed to describe one. In a comment, the name and description can be separated by a pipe: `@param name | description`
+
+### Fixed
+
+- A line below a list in a comment is no longer shown as part of the last list item, unless it is indented further than the item
+- A `@param`, `@return`, `@error` or `@field` that continues on the next line no longer has the rest shown in the description. A blank line ends the tag
+
 ## [1.71.0] - 2026-12-13
 
 ### Added

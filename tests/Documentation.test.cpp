@@ -415,10 +415,47 @@ TEST_CASE_FIXTURE(Fixture, "print_moonwave_documentation")
     auto documentation = printMoonwaveDocumentation(comments);
 
     CHECK_EQ(documentation, "Adds 5 to the input number\n"
-                            "\n\n**Parameters**\n"
-                            "\n- `x` number -- Input number"
-                            "\n\n**Returns**\n"
+                            "\n### Parameters\n"
+                            "```luau\n"
+                            "x: number -- Input number\n"
+                            "```"
+                            "\n\n### Returns\n"
                             "\n- number");
+}
+
+TEST_CASE("print_moonwave_documentation_with_tags_over_several_lines")
+{
+    auto documentation = printMoonwaveDocumentation({"Adds numbers", "\n", "@param x a number | nil", "that is optional", "@param y",
+        "@param z    | after a pipe, with enough words that it has to continue on a second line", "@return the sum", "of both", "\n",
+        "More details"});
+
+    CHECK_EQ(documentation, "Adds numbers\n"
+                            "\n\n"
+                            "\n\n"
+                            "More details\n"
+                            "\n### Parameters\n"
+                            "```luau\n"
+                            "x -- a number | nil that is optional\n"
+                            "y\n"
+                            "z -- after a pipe, with enough words that it has to continue\n"
+                            "  -- on a second line\n"
+                            "```"
+                            "\n\n### Returns\n"
+                            "\n- the sum of both");
+}
+
+TEST_CASE("print_moonwave_documentation_ends_a_list_at_a_line_that_is_not_indented")
+{
+    CHECK_EQ(printMoonwaveDocumentation({"Sizes:", "* 1 stud", "* 1 plate", "After the list.", "Same paragraph."}),
+        "Sizes:\n* 1 stud\n* 1 plate\n\nAfter the list.\nSame paragraph.\n");
+    CHECK_EQ(printMoonwaveDocumentation({"1. First", "After the list."}), "1. First\n\nAfter the list.\n");
+
+    // Indented lines continue the item
+    CHECK_EQ(printMoonwaveDocumentation({"- A long", "  item", "After."}), "- A long\n  item\n\nAfter.\n");
+
+    // Neither emphasis nor code is a list
+    CHECK_EQ(printMoonwaveDocumentation({"*Note* this", "text"}), "*Note* this\ntext\n");
+    CHECK_EQ(printMoonwaveDocumentation({"```", "- 1", "x", "```"}), "```\n- 1\nx\n```\n");
 }
 
 TEST_CASE_FIXTURE(Fixture, "print_throws_info")
@@ -446,12 +483,14 @@ TEST_CASE_FIXTURE(Fixture, "print_throws_info")
     auto documentation = printMoonwaveDocumentation(comments);
 
     CHECK_EQ(documentation, "Adds 5 to the input number\n"
-                            "\n\n**Parameters**\n"
-                            "\n- `x` number -- Input number"
-                            "\n\n**Returns**\n"
+                            "\n### Parameters\n"
+                            "```luau\n"
+                            "x: number -- Input number\n"
+                            "```"
+                            "\n\n### Returns\n"
                             "\n- number"
-                            "\n\n**Throws**\n"
-                            "\n- `NotANumber` -- Input is not a number");
+                            "\n\n### Errors\n"
+                            "\n- **`NotANumber`**: Input is not a number");
 }
 
 TEST_CASE_FIXTURE(Fixture, "ignored_tags")
@@ -479,8 +518,10 @@ TEST_CASE_FIXTURE(Fixture, "ignored_tags")
     auto documentation = printMoonwaveDocumentation(comments);
 
     CHECK_EQ(documentation, "Adds 5 to the input number\n"
-                            "\n\n**Parameters**\n"
-                            "\n- `x` number -- Testing");
+                            "\n### Parameters\n"
+                            "```luau\n"
+                            "x: number -- Testing\n"
+                            "```");
 }
 
 TEST_CASE_FIXTURE(Fixture, "singleline_comments_preserve_newlines")

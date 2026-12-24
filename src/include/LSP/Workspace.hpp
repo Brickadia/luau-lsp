@@ -13,6 +13,7 @@
 #include "LSP/WorkspaceFileResolver.hpp"
 #include "Luau/Common.h"
 #include "LSP/BrickadiaContent.hpp"
+#include "LSP/FunctionDetails.hpp"
 
 LUAU_FASTFLAG(LuauSolverV2)
 
@@ -173,7 +174,8 @@ public:
     std::optional<std::string> printParameterDocumentationForSymbol(
         const Luau::DocumentationSymbol& symbol, size_t paramIndex, bool hasSelfArgName = false) const;
     std::vector<std::string> getComments(const Luau::ModuleName& moduleName, const Luau::Location& node);
-    std::optional<std::string> getDocumentationForType(const Luau::TypeId ty);
+    /// The details of a function are found by following its code, so leave them out when many types are documented at once.
+    std::optional<std::string> getDocumentationForType(const Luau::TypeId ty, bool includeFunctionDetails = false);
     std::optional<std::string> getDocumentationForTypeReference(const Luau::ModuleName& moduleName, const Luau::ScopePtr& scope,
         const std::optional<Luau::AstName>& prefix, const Luau::Name& typeName, bool forAutocomplete);
     std::optional<std::string> getDocumentationForAstNode(const Luau::ModuleName& moduleName, const Luau::AstNode* node, const Luau::ScopePtr scope);
@@ -226,6 +228,34 @@ public:
     {
         return name == "$NULL_WORKSPACE";
     };
+
+    // Documentation and lookups, by the file that implements them
+
+    // Hover.cpp
+    /// Makes the hover. It can miss details of functions, see `modulesMissingTypes`.
+    std::optional<lsp::Hover> computeHover(const lsp::HoverParams& params, const LSPCancellationToken& cancellationToken);
+
+    // DocumentationParser.cpp
+    /// Finds the comment at the top of a module that describes it, which can also start with two dashes.
+    /// It can come after the modules that are required first.
+    /// A blank line separates it from the code, as it otherwise describes the first statement.
+    std::vector<std::string> getModuleComments(const Luau::ModuleName& moduleName);
+    std::vector<std::string> readComments(const Luau::ModuleName& moduleName, const TextDocument& textDocument,
+        const std::vector<Luau::Comment>& commentLocations, bool includeAllComments);
+
+    // FunctionDetails.cpp
+    /// Finds the parameters of a function, and the errors it can raise from its own code and that of the functions it calls.
+    /// Finds nothing for other types, and for functions without code, such as those in a definitions file.
+    FunctionDetails findFunctionDetails(const Luau::TypeId ty);
+    /// Modules that were checked without keeping the types inside them, which `findFunctionDetails` needed
+    std::vector<Luau::ModuleName> modulesMissingTypes;
+    /// Finds the module that a local variable is declared with, as in `local Module = require("./module")`
+    std::optional<Luau::ModuleName> findRequiredModule(const Luau::ModuleName& moduleName, const Luau::Location& nameLocation);
+    /// The literal that a table field or local variable always holds, as it is written in the code
+    std::optional<std::string> findConstantText(const Luau::ModuleName& moduleName, const Luau::Location& nameLocation);
+    /// Adds the values of constants to the printed fields of a table, such as `NotFound: string = "Not found."`
+    std::string showConstantFields(const Luau::TypeId type, const std::string& printedType);
+    std::string getSourceText(const Luau::ModuleName& moduleName, const Luau::Location& location);
 };
 
 void throwIfCancelled(const LSPCancellationToken& cancellationToken);
