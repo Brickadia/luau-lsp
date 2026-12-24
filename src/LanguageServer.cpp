@@ -712,6 +712,7 @@ lsp::InitializeResult LanguageServer::onInitialize(const lsp::InitializeParams& 
             InitializationOptions options = params.initializationOptions.value();
             if (options.workspaceTrusted.has_value())
                 client->workspaceTrusted = *options.workspaceTrusted;
+            client->coloredHover = options.coloredHover.value_or(false);
             if (!options.fflags.empty())
             {
                 registerFastFlags(

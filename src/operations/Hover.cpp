@@ -488,8 +488,54 @@ std::optional<lsp::Hover> WorkspaceFolder::hoverInComment(const Luau::ModuleName
     return std::nullopt;
 }
 
+std::vector<Luau::ScopePtr> WorkspaceFolder::findHoverScopes(
+    const lsp::HoverParams& params, const std::vector<std::pair<Luau::ModuleName, Luau::Position>>& sources)
+{
+    std::vector<Luau::ScopePtr> result;
+    auto add = [&](const Luau::ModuleName& moduleName, const Luau::Position& position)
+    {
+        if (auto module = getModule(moduleName, /* forAutocomplete: */ false))
+            if (auto scope = Luau::findScopeAtPosition(*module, position))
+                result.push_back(scope);
+    };
+    for (const auto& [moduleName, position] : sources)
+        if (!definitionsFileState.count(moduleName))
+            add(moduleName, position);
+
+    std::string packageName;
+    if (params.textDocument.uri == getStandardLibraryUri())
+    {
+        result.push_back(frontend.globals.globalScope);
+    }
+    else if (findDefinitionsFile(params.textDocument.uri, &packageName))
+    {
+        auto environment = getDefinitionsEnvironment(packageName);
+        // The runtime only has its own environment next to those of content and terrain
+        if (!environment && (!resolvedContentDefinitionsFiles.empty() || !resolvedTerrainDefinitionsFiles.empty()))
+            environment = RuntimeEnvironment;
+        result.push_back(environment ? frontend.getEnvironmentScope(*environment) : frontend.globals.globalScope);
+    }
+    else if (auto textDocument = fileResolver.getTextDocument(params.textDocument.uri))
+    {
+        add(fileResolver.getModuleName(params.textDocument.uri), textDocument->convertPosition(params.position));
+    }
+    return result;
+}
+
 std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params, const LSPCancellationToken& cancellationToken)
 {
+    std::vector<std::pair<Luau::ModuleName, Luau::Position>> sources;
+    commentSources = client->coloredHover ? &sources : nullptr;
+    // Also when cancelled, which throws
+    struct ResetSources
+    {
+        WorkspaceFolder& workspace;
+        ~ResetSources()
+        {
+            workspace.commentSources = nullptr;
+        }
+    } resetSources{*this};
+
     // Checking a module again replaces its types, so start over instead of doing so halfway.
     // Each attempt can reach further into the functions that are called.
     constexpr int kMaxAttempts = 8;
@@ -497,12 +543,16 @@ std::optional<lsp::Hover> WorkspaceFolder::hover(const lsp::HoverParams& params,
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt)
     {
         modulesMissingTypes.clear();
+        sources.clear();
         result = computeHover(params, cancellationToken);
         if (modulesMissingTypes.empty())
             break;
         for (const auto& moduleName : modulesMissingTypes)
             frontend.markDirty(moduleName);
     }
+
+    if (result && client->coloredHover)
+        result->contents.value = colorReferences(result->contents.value, findHoverScopes(params, sources));
     return result;
 }
 

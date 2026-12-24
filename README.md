@@ -17,7 +17,7 @@ Launch Brickadia once so it writes `Brickadia.d.luau`, `BrickadiaContent.d.luau`
 - Scripts under `define/` check against `BrickadiaContent.d.luau`.
 - All other scripts check against `Brickadia.d.luau` plus registered content from the workspace, `.brz` dependencies, and `DefaultAssetRedirects.ini`.
 - `AssetId` strings have autocomplete, hover docs, go-to-definition, and validation.
-- Names of types, variables and functions in backticks inside comments, such as `` `MyType` ``, `` `Module.member` `` or `` `Enum.BrickMaterial.Plastic` ``, have hover docs, go-to-definition, and highlighting. Paths of scripts that start with `./`, such as `` `./define/define.luau` ``, also have hover docs and go-to-definition.
+- Names of types, variables and functions in backticks inside comments, such as `` `MyType` ``, `` `Module.member` `` or `` `Enum.BrickMaterial.Plastic` ``, have hover docs, go-to-definition, and highlighting. In hovers, they have the colors of your theme. Paths of scripts that start with `./`, such as `` `./define/define.luau` ``, also have hover docs and go-to-definition.
 
 ### Terrain
 

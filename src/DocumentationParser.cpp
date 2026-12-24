@@ -906,6 +906,8 @@ std::vector<std::string> WorkspaceFolder::readComments(
 {
     if (commentLocations.empty())
         return {};
+    if (commentSources)
+        commentSources->emplace_back(moduleName, commentLocations.front().location.begin);
 
     std::vector<std::string> comments{};
     for (auto& comment : commentLocations)

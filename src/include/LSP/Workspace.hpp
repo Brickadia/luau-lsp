@@ -257,8 +257,13 @@ public:
         const Luau::ModuleName& moduleName, const Luau::ModulePtr& module, const CommentReference& reference, const ResolvedCommentValue& resolved);
 
     // Hover.cpp
-    /// Makes the hover. It can miss details of functions, see `modulesMissingTypes`.
+    /// Makes the hover, which `hover` then colors. It can miss details of functions, see `modulesMissingTypes`.
     std::optional<lsp::Hover> computeHover(const lsp::HoverParams& params, const LSPCancellationToken& cancellationToken);
+    /// Finds the scopes that the names in a hover can come from: first those of the comments that it shows, then the hovered one
+    std::vector<Luau::ScopePtr> findHoverScopes(
+        const lsp::HoverParams& params, const std::vector<std::pair<Luau::ModuleName, Luau::Position>>& sources);
+    /// Where the comments shown in a hover were written, so that the names in them can be found from there. Only set during a hover.
+    std::vector<std::pair<Luau::ModuleName, Luau::Position>>* commentSources = nullptr;
 
     // DocumentationParser.cpp
     /// Finds the comment at the top of a module that describes it, which can also start with two dashes.

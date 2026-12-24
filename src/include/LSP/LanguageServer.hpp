@@ -30,8 +30,9 @@ struct InitializationOptions
 {
     std::unordered_map<std::string, std::string> fflags{};
     std::optional<bool> workspaceTrusted;
+    std::optional<bool> coloredHover;
 };
-NLOHMANN_DEFINE_OPTIONAL(InitializationOptions, fflags, workspaceTrusted)
+NLOHMANN_DEFINE_OPTIONAL(InitializationOptions, fflags, workspaceTrusted, coloredHover)
 
 class LanguageServer
 {

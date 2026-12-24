@@ -62,6 +62,7 @@ target_sources(Luau.LanguageServer PRIVATE
         src/CommentReferences.cpp
         src/DocumentationParser.cpp
         src/FunctionDetails.cpp
+        src/HoverColors.cpp
         src/LuauDocumentation.cpp
         src/StandardLibrary.cpp
         src/LuauExt.cpp

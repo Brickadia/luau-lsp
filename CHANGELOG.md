@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Hovering a built-in type, such as `unknown`, now explains it
 - Hovering `error` now explains each level
 - Enums and their variants, such as `Enum.BrickMaterial.Plastic`, now have their own colors, in code and in comments
+- VS Code: names in backticks in the text of a hover now have the same colors as in code, taken from the active theme
 - Paths of scripts that start with `./`, in backticks inside comments, such as `` `./define/define.luau` ``, now open the script with go to definition, and hovering one shows the comment at the top of the script. The path can start from the folder of the comment's file or from any folder above it, up to the one that is open in the editor. In VS Code, they have the color of links
 - Go to definition on a variable that holds a module, as in `local Module = require("./module")`, now opens the module's file
 - Hovering a variable that holds a module now shows the comment at the top of that module, if a blank line separates it from the code. It can be above or below the first `require` lines, and start with `--` or `---`

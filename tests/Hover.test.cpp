@@ -1595,6 +1595,50 @@ TEST_CASE_FIXTURE(Fixture, "hovering_a_type_in_a_block_comment_shows_its_definit
     CHECK_NE(result->contents.value.find("type Foo = {"), std::string::npos);
 }
 
+TEST_CASE_FIXTURE(Fixture, "names_in_the_text_of_a_hover_are_colored_if_the_client_supports_it")
+{
+    newDocument("required.luau", R"(
+        const SIZE = 1
+        type Foo = { x: number }
+        local Required = {}
+        --- Uses `SIZE`, `Foo.x`, `missing`, and ``Foo``.
+        --- ```
+        --- `Foo` <b>
+        --- ```
+        function Required.run(foo: Foo) return SIZE end
+        return Required
+    )");
+
+    // `SIZE` and `Foo` only exist in the module that the comment is in
+    auto [source, marker] = sourceWithMarker(R"(
+        local Required = require("./required.luau")
+        Required.r|un({ x = 1 })
+    )");
+    auto uri = newDocument("main.luau", source);
+
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{uri};
+    params.position = marker;
+
+    // Other clients would show the marks as text
+    auto result = workspace.hover(params, nullptr);
+    REQUIRE(result);
+    CHECK_NE(result->contents.value.find("Uses `SIZE`, `Foo.x`, `missing`, and ``Foo``."), std::string::npos);
+
+    client->coloredHover = true;
+    result = workspace.hover(params, nullptr);
+    client->coloredHover = false;
+    REQUIRE(result);
+    CAPTURE(result->contents.value);
+    CHECK_NE(result->contents.value.find("Uses <code><span style=\"color:var(--luau-variable-readonly);\">SIZE</span></code>, "
+                                         "<code><span style=\"color:var(--luau-type);\">Foo</span>."
+                                         "<span style=\"color:var(--luau-property);\">x</span></code>, "
+                                         "`missing`, and ``Foo``."),
+        std::string::npos);
+    CHECK_NE(result->contents.value.find("`Foo` <b>"), std::string::npos);
+    CHECK(Luau::startsWith(result->contents.value, "<!--luau-colors-->"));
+}
+
 TEST_CASE_FIXTURE(Fixture, "variable_that_holds_a_module_shows_the_comment_at_the_top_of_the_module")
 {
     const std::string code = "local Module = { x = 1 }\nreturn Module\n";
@@ -1662,6 +1706,64 @@ TEST_CASE_FIXTURE(Fixture, "path_of_a_script_in_a_comment_shows_the_comment_at_t
     CHECK_EQ(hover("./define/broken.luau"), "`./define/broken.luau`" + kDocumentationBreaker + "Broken.\n");
     CHECK_EQ(hover("./define/types.d.luau"), "`./define/types.d.luau`");
     CHECK_EQ(hover("./define/missing.luau"), "");
+
+    client->coloredHover = true;
+    auto contents = hover("./define/described.luau");
+    client->coloredHover = false;
+    CHECK_NE(contents.find("<span style=\"color:var(--luau-link);\">./define/described.luau</span>"), std::string::npos);
+    CHECK_NE(contents.find("<span style=\"color:var(--luau-type);\">Foo</span>"), std::string::npos);
+}
+
+TEST_CASE_FIXTURE(Fixture, "script_paths_in_colored_hovers_are_links")
+{
+    auto [source, marker] = sourceWithMarker("--- See `./define/define.luau`.\nlocal function r|un() end\n");
+    lsp::HoverParams params;
+    params.textDocument = lsp::TextDocumentIdentifier{newDocument("main.luau", source)};
+    params.position = marker;
+    client->coloredHover = true;
+    auto result = workspace.hover(params, nullptr);
+    client->coloredHover = false;
+    REQUIRE(result);
+    CAPTURE(result->contents.value);
+    CHECK_NE(result->contents.value.find("<code><span style=\"color:var(--luau-link);\">./define/define.luau</span></code>"), std::string::npos);
+}
+
+TEST_CASE_FIXTURE(Fixture, "hovers_with_html_outside_of_a_code_block_have_no_colors")
+{
+    // Colors need HTML, so the client must not allow it if any of these tags could be read as HTML.
+    // Most have code that Markdown finds elsewhere than a line by line search does.
+    const std::vector<std::string> comments{
+        "--- `Foo` <img>",
+        "--- `Foo` `<img>`",
+        "--- `Foo` \\`<img>`",
+        "--- `Foo` `a\n--- b` <img> `c",
+        "--- `Foo`\n--- - ```\n---   a\n---   ```\n--- <img>",
+        "--- `Foo`\n--- - a\n---   ```\n--- <img>",
+        "--- `Foo`\n--- > ```\n--- <img>",
+        "--- `Foo`\n--- ~~~\n--- ```\n--- ~~~\n--- <img>",
+        "--- `Foo`\n--- ````\n--- ```\n--- ````\n--- <img>",
+        "--- `Foo`\n--- ```a`<img>",
+        "--- `Foo`\n--- ```\n--- ````\n--- <img>",
+        "--- `Foo` <http://a`b> <img> `c",
+        "--- `Foo`\n---\n--- a | b | c\n--- - | - | -\n--- ` | <img> | `",
+        "--- <!--luau-colors--><!--luau-colors--><img>",
+    };
+
+    client->coloredHover = true;
+    for (size_t i = 0; i < comments.size(); ++i)
+    {
+        // Not with a marker, as tables also have that character
+        const std::string source = "type Foo = number\n" + comments[i] + "\nlocal function run() end\n";
+        lsp::HoverParams params;
+        params.textDocument = lsp::TextDocumentIdentifier{newDocument("main" + std::to_string(i) + ".luau", source)};
+        params.position = lsp::Position{static_cast<size_t>(std::count(source.begin(), source.end(), '\n')) - 1, 16};
+        auto result = workspace.hover(params, nullptr);
+        REQUIRE(result);
+        CAPTURE(result->contents.value);
+        CHECK_NE(result->contents.value.find("<img>"), std::string::npos);
+        CHECK_FALSE(Luau::startsWith(result->contents.value, "<!--luau-colors-->"));
+    }
+    client->coloredHover = false;
 }
 
 TEST_CASE_FIXTURE(Fixture, "hovering_works_with_very_long_lines")

@@ -102,6 +102,13 @@ static void findReferencesInLine(std::string_view line, unsigned int lineNumber,
     }
 }
 
+std::vector<CommentReference> findReferencesInLine(const std::string& line)
+{
+    std::vector<CommentReference> result;
+    findReferencesInLine(line, 0, 0, line.size(), result);
+    return result;
+}
+
 static void findReferencesInComment(
     const Luau::Location& comment, std::string_view text, const std::vector<size_t>& lineOffsets, std::vector<CommentReference>& result)
 {

@@ -2562,6 +2562,33 @@ declare function Order(): Order
     CHECK_EQ(tokens->data[18], static_cast<size_t>(lsp::SemanticTokenTypes::Property));
 }
 
+TEST_CASE("names_in_the_text_of_a_hover_from_a_definitions_file_are_colored")
+{
+    BrickadiaContentFixture f("mymod", ".types", R"(
+declare extern type Order with
+    --- Same as `Order:Add`, not `Other`.
+    function Add(self, item: string): number
+end
+declare function Order(): Order
+)");
+    f.client->coloredHover = true;
+    f.tempDir.write_child("mymod/Meta/Bundle.json", R"({"type":"Mod","modId":"mymod","dependencies":[]})");
+    Uri script = f.openDoc("mymod/server/main.luau", "Order():Add(\"\")\n");
+
+    auto hover = [&](const Uri& document, unsigned int line, unsigned int column)
+    {
+        lsp::HoverParams params;
+        params.textDocument = {document};
+        params.position = {line, column};
+        auto result = f.workspace->hover(params, nullptr);
+        return result ? result->contents.value : "";
+    };
+    const std::string expected = "Same as <code><span style=\"color:var(--luau-type);\">Order</span>:"
+                                 "<span style=\"color:var(--luau-method);\">Add</span></code>, not `Other`.";
+    CHECK_NE(hover(script, 0, 9).find(expected), std::string::npos);
+    CHECK_NE(hover(Uri::file(f.tempDir.path() + "/.types/Brickadia.d.luau"), 3, 14).find(expected), std::string::npos);
+}
+
 TEST_CASE("references_of_names_in_a_definitions_file_include_scripts")
 {
     BrickadiaContentFixture f("mymod", ".types", R"(
